@@ -1,4 +1,5 @@
 #include "heuristicsearch.h"
+#include "nnue.h"
 
 #include <algorithm>
 #include <atomic>
@@ -159,6 +160,8 @@ struct SearchState {
     TtEntry *table = nullptr;
     quint64 tableMask = 0;
     const SearchControl *control = nullptr;
+    const Nnue::Network *nnue = nullptr;
+    std::unique_ptr<std::array<Nnue::Accumulator, MaxSearchPly + 2>> nnueStack;
     int nodes = 0;
     bool stopped = false;
     bool nullMove = false;
@@ -379,15 +382,43 @@ MoveOrdering computeMoveOrdering(const FastBoard &pos, FastMove move,
     return ordering;
 }
 
-int leafScore(const FastBoard &pos, bool inCheck) {
+int leafScore(const FastBoard &pos, bool inCheck, const SearchState &state,
+              int ply) {
     const FastColor side = static_cast<FastColor>(pos.sideToMove);
     const quint64 key = pos.hash;
     int white = 0;
     if (!EvalCache::instance().lookup(key, &white)) {
-        white = evaluateBoard(pos, inCheck, nullptr);
+        if (state.nnue != nullptr && state.nnueStack != nullptr &&
+            ply <= MaxSearchPly && (*state.nnueStack)[ply].valid[0] &&
+            (*state.nnueStack)[ply].valid[1]) {
+            white = state.nnue->evaluateFromAccumulator(
+                pos, (*state.nnueStack)[ply]);
+        } else {
+            white = evaluateBoard(pos, inCheck, nullptr);
+        }
         EvalCache::instance().store(key, white);
     }
     return std::clamp(signFor(side) * white, -MaxEvalScore, MaxEvalScore);
+}
+
+inline void pushNnueMove(const FastBoard &posAfterMove, FastMove move,
+                         const FastUndo &undo, FastColor movingColor,
+                         int parentPly, SearchState &state) {
+    if (state.nnue != nullptr && state.nnueStack != nullptr &&
+        parentPly + 1 <= MaxSearchPly) {
+        const Nnue::DirtyUpdate update =
+            Nnue::buildDirtyUpdate(move, undo, movingColor);
+        state.nnue->updateAccumulator(
+            posAfterMove, (*state.nnueStack)[parentPly], update,
+            (*state.nnueStack)[parentPly + 1]);
+    }
+}
+
+inline void pushNnueNullMove(int parentPly, SearchState &state) {
+    if (state.nnue != nullptr && state.nnueStack != nullptr &&
+        parentPly + 1 <= MaxSearchPly) {
+        (*state.nnueStack)[parentPly + 1] = (*state.nnueStack)[parentPly];
+    }
 }
 
 bool isPathDraw(const FastBoard &pos, SearchState &state, int ply, bool inCheck) {
@@ -443,7 +474,7 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
 
     int best = -SearchInfinity;
     if (!inCheck) {
-        const int standPat = leafScore(pos, false);
+        const int standPat = leafScore(pos, false, state, ply);
         if (standPat >= beta) {
             return standPat;
         }
@@ -454,7 +485,7 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
     }
 
     if (depth <= 0 || ply >= MaxSearchPly) {
-        return inCheck ? leafScore(pos, true) : best;
+        return inCheck ? leafScore(pos, true, state, ply) : best;
     }
 
     FastMove moves[MaxMoves];
@@ -488,6 +519,7 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
         if (!pos.makeMove(move, undo)) {
             continue;
         }
+        pushNnueMove(pos, move, undo, side, ply, state);
         anyLegal = true;
         const int score =
             -quiescence(pos, depth - 1, -beta, -alpha, ply + 1, state);
@@ -541,6 +573,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         !state.nullMove && pos.hasNonPawnMaterial(side)) {
         FastNullUndo nullUndo;
         if (pos.makeNullMove(nullUndo)) {
+            pushNnueNullMove(ply, state);
             const int previousNullPly = state.lastNullPly;
             state.nullMove = true;
             state.lastNullPly = ply;
@@ -578,7 +611,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
     const bool futileNode = depth == 1 && !inCheck;
     int staticEval = 0;
     if (futileNode) {
-        staticEval = leafScore(pos, inCheck);
+        staticEval = leafScore(pos, inCheck, state, ply);
     }
     int best = futileNode ? staticEval : -SearchInfinity;
     FastMove bestMove = NoFastMove;
@@ -600,6 +633,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         if (!pos.makeMove(move, undo)) {
             continue;
         }
+        pushNnueMove(pos, move, undo, side, ply, state);
         const bool firstMove = !anyLegal;
         anyLegal = true;
         const bool givesCheck = pos.isInCheck(static_cast<FastColor>(pos.sideToMove));
@@ -682,14 +716,22 @@ RootResult searchRootChunk(const FastBoard &rootBoard, const FastMove *moves,
                            int quiescenceDepth, int alpha, int beta,
                            std::atomic<int> &sharedAlpha,
                            std::atomic<bool> &stop, TtEntry *table,
-                           quint64 tableMask, const SearchControl *control) {
+                           quint64 tableMask, const SearchControl *control,
+                           const Nnue::Network *nnue) {
     FastBoard root = rootBoard;
     SearchState state;
     state.table = table;
     state.tableMask = tableMask;
     state.control = control;
+    state.nnue = nnue;
+    if (nnue != nullptr) {
+        state.nnueStack =
+            std::make_unique<std::array<Nnue::Accumulator, MaxSearchPly + 2>>();
+        nnue->refreshAccumulator(root, (*state.nnueStack)[0]);
+    }
     state.pathKeys[0] = root.hash;
 
+    const FastColor rootSide = static_cast<FastColor>(root.sideToMove);
     RootResult result;
     for (const int index : indices) {
         if (stop.load(std::memory_order_relaxed) || state.stopped) {
@@ -700,6 +742,7 @@ RootResult searchRootChunk(const FastBoard &rootBoard, const FastMove *moves,
         if (!root.makeMove(move, undo)) {
             continue;
         }
+        pushNnueMove(root, move, undo, rootSide, 0, state);
         const int windowAlpha = sharedAlpha.load(std::memory_order_relaxed);
         const int score = -negamax(root, depth - 1, quiescenceDepth, -beta,
                                    -windowAlpha, 1, state);
@@ -856,7 +899,8 @@ private:
 RootResult parallelRootSearch(const FastBoard &rootBoard, const FastMove *moves,
                               int moveCount, int depth, int quiescenceDepth,
                               int alpha, int beta, TtEntry *table,
-                              quint64 tableMask, const SearchControl *control) {
+                              quint64 tableMask, const SearchControl *control,
+                              const Nnue::Network *nnue) {
     const int workers = std::min(rootWorkerLimit(), std::min(moveCount, 16));
 
     std::atomic<int> sharedAlpha{alpha};
@@ -869,7 +913,7 @@ RootResult parallelRootSearch(const FastBoard &rootBoard, const FastMove *moves,
         }
         return searchRootChunk(rootBoard, moves, indices, depth,
                                quiescenceDepth, alpha, beta, sharedAlpha, stop,
-                               table, tableMask, control);
+                               table, tableMask, control, nnue);
     }
 
     SearchPool &pool = SearchPool::instance();
@@ -881,11 +925,11 @@ RootResult parallelRootSearch(const FastBoard &rootBoard, const FastMove *moves,
 
     pool.run(workers, [&rootBoard, moves, &chunks, &results, depth,
                        quiescenceDepth, alpha, beta, &sharedAlpha, &stop, table,
-                       tableMask, control](int worker) {
+                       tableMask, control, nnue](int worker) {
         results[static_cast<std::size_t>(worker)] = searchRootChunk(
             rootBoard, moves, chunks[static_cast<std::size_t>(worker)], depth,
             quiescenceDepth, alpha, beta, sharedAlpha, stop, table, tableMask,
-            control);
+            control, nnue);
     });
 
     RootResult best;
@@ -1106,6 +1150,9 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
         control = &controlStorage;
     }
 
+    const std::shared_ptr<const Nnue::Network> activeNnue =
+        Nnue::activeNetwork();
+
     constexpr int AspirationDelta = 200;
     int best = 0;
     bool completed = false;
@@ -1137,7 +1184,7 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
             }
             rootResult = parallelRootSearch(
                 rootBoard, moves, moveCount, iteration, quiescenceDepth, alpha,
-                beta, table, tableMask, control);
+                beta, table, tableMask, control, activeNnue.get());
             result.nodes += rootResult.nodes;
             if (rootResult.aborted) {
                 result.aborted = true;

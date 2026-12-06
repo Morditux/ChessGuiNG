@@ -904,9 +904,11 @@ void AppConfigTest::testLoadAndSaveAnalysisSettings() {
     QCOMPARE(config.analysisDepth(), 0);
     QCOMPARE(config.analysisMultiPv(), 1);
     QCOMPARE(config.auditDepth(), 18);
+    QCOMPARE(config.builtinDifficulty(), QStringLiteral("club"));
     config.setAnalysisDepth(14);
     config.setAnalysisMultiPv(4);
     config.setAuditDepth(22);
+    config.setBuiltinDifficulty(QStringLiteral("strong"));
     QVERIFY(config.save());
 
     AppConfig reloaded(confPath);
@@ -914,6 +916,11 @@ void AppConfigTest::testLoadAndSaveAnalysisSettings() {
     QCOMPARE(reloaded.analysisDepth(), 14);
     QCOMPARE(reloaded.analysisMultiPv(), 4);
     QCOMPARE(reloaded.auditDepth(), 22);
+    QCOMPARE(reloaded.builtinDifficulty(), QStringLiteral("strong"));
+
+    // Unknown difficulty keys fall back to the default ("club").
+    reloaded.setBuiltinDifficulty(QStringLiteral("unknown-level"));
+    QCOMPARE(reloaded.builtinDifficulty(), QStringLiteral("club"));
 
     // The limits are clamped to what the engine panel supports.
     reloaded.setAnalysisDepth(-3);
@@ -927,6 +934,7 @@ void AppConfigTest::testLoadAndSaveAnalysisSettings() {
     QCOMPARE(reloaded.analysisDepth(), 0);
     QCOMPARE(reloaded.analysisMultiPv(), 1);
     QCOMPARE(reloaded.auditDepth(), 18);
+    QCOMPARE(reloaded.builtinDifficulty(), QStringLiteral("club"));
 }
 
 QTEST_MAIN(AppConfigTest)

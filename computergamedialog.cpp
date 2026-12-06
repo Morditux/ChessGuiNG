@@ -1,4 +1,4 @@
-// Dialog for configuring a new game against the current UCI engine.
+// Dialog for configuring a new game against a UCI engine or the built-in engine.
 
 #include "computergamedialog.h"
 
@@ -11,27 +11,30 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QRandomGenerator>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QVBoxLayout>
 
-ComputerGameDialog::ComputerGameDialog(const QString &engineName,
-                                       QWidget *parent)
-    : QDialog(parent) {
+ComputerGameDialog::ComputerGameDialog(
+    const QString &engineName,
+    bool externalEngineAvailable,
+    ComputerGameSettings::BuiltinDifficulty defaultDifficulty,
+    QWidget *parent)
+    : QDialog(parent)
+    , externalEngineName_(engineName)
+    , externalEngineAvailable_(externalEngineAvailable) {
     setWindowTitle(tr("Play against computer"));
     setModal(true);
-    setMinimumWidth(440);
-    resize(520, 470);
+    setMinimumWidth(460);
+    resize(540, 540);
 
     auto *mainLayout = new QVBoxLayout(this);
     mainLayout->setContentsMargins(12, 12, 12, 12);
     mainLayout->setSpacing(10);
 
-    auto *engineLabel = new QLabel(
-        tr("The game will use the currently loaded UCI engine: %1")
-            .arg(engineName.isEmpty() ? tr("UCI Engine") : engineName),
-        this);
-    engineLabel->setWordWrap(true);
-    mainLayout->addWidget(engineLabel);
+    engineLabel_ = new QLabel(this);
+    engineLabel_->setWordWrap(true);
+    mainLayout->addWidget(engineLabel_);
 
     auto *pgnGroup = new QGroupBox(tr("PGN information"), this);
     auto *pgnLayout = new QFormLayout(pgnGroup);
@@ -62,6 +65,8 @@ ComputerGameDialog::ComputerGameDialog(const QString &engineName,
 
     engineNameEdit_ = new QLineEdit(engineName, pgnGroup);
     engineNameEdit_->setObjectName(QStringLiteral("engineNameEdit"));
+    connect(engineNameEdit_, &QLineEdit::textEdited, this,
+            [this](const QString &) { engineNameEdited_ = true; });
     pgnLayout->addRow(tr("Engine name:"), engineNameEdit_);
 
     mainLayout->addWidget(pgnGroup);
@@ -69,6 +74,47 @@ ComputerGameDialog::ComputerGameDialog(const QString &engineName,
     auto *gameGroup = new QGroupBox(tr("Game settings"), this);
     auto *gameLayout = new QFormLayout(gameGroup);
     gameLayout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+
+    opponentCombo_ = new QComboBox(gameGroup);
+    opponentCombo_->setObjectName(QStringLiteral("opponentCombo"));
+    if (externalEngineAvailable_) {
+        const QString label = externalEngineName_.isEmpty()
+                                  ? tr("UCI Engine")
+                                  : externalEngineName_;
+        opponentCombo_->addItem(tr("UCI engine — %1").arg(label), false);
+    }
+    opponentCombo_->addItem(tr("Built-in engine (ChessGui)"), true);
+    opponentCombo_->setCurrentIndex(0);
+    opponentCombo_->setToolTip(
+        tr("Choose between the loaded UCI engine and the built-in opponent"));
+    gameLayout->addRow(tr("Opponent:"), opponentCombo_);
+
+    difficultyCombo_ = new QComboBox(gameGroup);
+    difficultyCombo_->setObjectName(QStringLiteral("difficultyCombo"));
+    difficultyCombo_->addItem(
+        tr("Beginner (~1000 Elo)"),
+        static_cast<int>(ComputerGameSettings::BuiltinDifficulty::Beginner));
+    difficultyCombo_->addItem(
+        tr("Intermediate (~1500 Elo)"),
+        static_cast<int>(ComputerGameSettings::BuiltinDifficulty::Intermediate));
+    difficultyCombo_->addItem(
+        tr("Club (~1900 Elo)"),
+        static_cast<int>(ComputerGameSettings::BuiltinDifficulty::Club));
+    difficultyCombo_->addItem(
+        tr("Strong (~2100 Elo)"),
+        static_cast<int>(ComputerGameSettings::BuiltinDifficulty::Strong));
+    const int defaultDiffIndex =
+        difficultyCombo_->findData(static_cast<int>(defaultDifficulty));
+    difficultyCombo_->setCurrentIndex(defaultDiffIndex >= 0 ? defaultDiffIndex : 2);
+    difficultyCombo_->setToolTip(
+        tr("Playing strength of the built-in opponent"));
+    gameLayout->addRow(tr("Difficulty:"), difficultyCombo_);
+
+    connect(opponentCombo_, &QComboBox::currentIndexChanged, this,
+            [this](int) { updateOpponentUi(); });
+    connect(difficultyCombo_, &QComboBox::currentIndexChanged, this,
+            [this](int) { updateOpponentUi(); });
+    updateOpponentUi();
 
     colorCombo_ = new QComboBox(gameGroup);
     colorCombo_->setObjectName(QStringLiteral("colorCombo"));
@@ -162,6 +208,8 @@ ComputerGameSettings ComputerGameDialog::settings() const {
     result.round = roundEdit_->text();
     result.playerName = playerNameEdit_->text();
     result.engineName = engineNameEdit_->text();
+    result.useBuiltinEngine = isBuiltinSelected();
+    result.builtinDifficulty = selectedDifficulty();
 
     const qint64 presetMilliseconds = timeControlCombo_->currentData().toLongLong();
     if (presetMilliseconds < 0) {
@@ -189,6 +237,14 @@ ComputerGameSettings ComputerGameDialog::settings() const {
     return result;
 }
 
+QComboBox *ComputerGameDialog::opponentCombo() const {
+    return opponentCombo_;
+}
+
+QComboBox *ComputerGameDialog::difficultyCombo() const {
+    return difficultyCombo_;
+}
+
 QComboBox *ComputerGameDialog::timeControlCombo() const {
     return timeControlCombo_;
 }
@@ -203,6 +259,53 @@ QSpinBox *ComputerGameDialog::customMinutesSpin() const {
 
 QSpinBox *ComputerGameDialog::customIncrementSpin() const {
     return customIncrementSpin_;
+}
+
+bool ComputerGameDialog::isBuiltinSelected() const {
+    return opponentCombo_ == nullptr || opponentCombo_->currentData().toBool();
+}
+
+ComputerGameSettings::BuiltinDifficulty
+ComputerGameDialog::selectedDifficulty() const {
+    if (difficultyCombo_ == nullptr) {
+        return ComputerGameSettings::BuiltinDifficulty::Club;
+    }
+    return static_cast<ComputerGameSettings::BuiltinDifficulty>(
+        difficultyCombo_->currentData().toInt());
+}
+
+void ComputerGameDialog::updateOpponentUi() {
+    const bool builtin = isBuiltinSelected();
+    difficultyCombo_->setEnabled(builtin);
+
+    if (builtin) {
+        if (externalEngineAvailable_) {
+            engineLabel_->setText(
+                tr("The game will use the built-in ChessGui engine "
+                   "(no external UCI engine required)."));
+        } else {
+            engineLabel_->setText(
+                tr("No external UCI engine is loaded: the game will use the "
+                   "built-in ChessGui engine."));
+        }
+        if (!engineNameEdited_) {
+            const QSignalBlocker blocker(engineNameEdit_);
+            engineNameEdit_->setText(
+                ComputerGameSettings::builtinEngineDisplayName(
+                    selectedDifficulty()));
+        }
+    } else {
+        const QString display = externalEngineName_.isEmpty()
+                                    ? tr("UCI Engine")
+                                    : externalEngineName_;
+        engineLabel_->setText(
+            tr("The game will use the currently loaded UCI engine: %1")
+                .arg(display));
+        if (!engineNameEdited_) {
+            const QSignalBlocker blocker(engineNameEdit_);
+            engineNameEdit_->setText(externalEngineName_);
+        }
+    }
 }
 
 void ComputerGameDialog::updateCustomTimeEnabled() {

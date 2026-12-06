@@ -30,3 +30,11 @@ README states that it is provided under restrictive, personal-use terms rather
 than a permissive open-source license. The provenance and redistribution terms
 of the supplied `assets/books/book.bin` should be verified separately before
 redistributing it.
+
+## Stockfish 16 NNUE network (`nn-5af11540bbfe.nnue`)
+
+The optional `nn-5af11540bbfe.nnue` neural network file downloaded at CMake
+configure time from `https://tests.stockfishchess.org/api/nn/nn-5af11540bbfe.nnue`
+is released by the Stockfish project under the Creative Commons Zero 1.0
+Universal (CC0 1.0) public domain dedication. The clean-room C++20 reader and
+evaluator in `nnue.h` / `nnue.cpp` are original code licensed under GPL-2.0-only.

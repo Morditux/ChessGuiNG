@@ -12,6 +12,7 @@
 #include <QTemporaryDir>
 
 #include "fakegateway.h"
+#include "builtinengineworker.h"
 #include "gamecontroller.h"
 #include "gatewayclient.h"
 #include "uciengine.h"
@@ -201,6 +202,8 @@ private slots:
     void testEvaluationDepthSetting();
     void testEvaluationCurveIsComputedInTheBackground();
     void testEvaluationCurveCanBeCancelled();
+    void testBuiltinEngineDifficultyConfig();
+    void testBuiltinEngineGameWithoutExternalEngine();
 };
 
 void GameControllerTest::initTestCase() {
@@ -1782,6 +1785,82 @@ void GameControllerTest::testTakeBackKeepsVariations() {
     // keeps the tree: only the displayed line got shorter.
     QCOMPARE(controller.variationCount(), 0 + (controller.pgnText().contains(QLatin1Char('(')) ? 1 : 0));
     QCOMPARE(controller.uciMoves(), QStringList({QStringLiteral("e2e4")}));
+}
+
+void GameControllerTest::testBuiltinEngineDifficultyConfig() {
+    const auto beginner = BuiltinEngineWorker::configForDifficulty(
+        ComputerGameSettings::BuiltinDifficulty::Beginner, 300000, 0);
+    const auto intermediate = BuiltinEngineWorker::configForDifficulty(
+        ComputerGameSettings::BuiltinDifficulty::Intermediate, 300000, 0);
+    const auto club = BuiltinEngineWorker::configForDifficulty(
+        ComputerGameSettings::BuiltinDifficulty::Club, 300000, 0);
+    const auto strong = BuiltinEngineWorker::configForDifficulty(
+        ComputerGameSettings::BuiltinDifficulty::Strong, 300000, 3000);
+
+    QVERIFY(!beginner.useBook);
+    QVERIFY(beginner.randomnessCp > 0);
+    QVERIFY(intermediate.useBook);
+    QCOMPARE(intermediate.randomnessCp, 0);
+    QVERIFY(beginner.maxDepth < intermediate.maxDepth);
+    QVERIFY(intermediate.maxDepth < club.maxDepth);
+    QVERIFY(club.maxDepth < strong.maxDepth);
+    QVERIFY(strong.quiescenceDepth >= 6);
+
+    // Low remaining clock caps the time budget so the engine does not flag.
+    const auto lowTime = BuiltinEngineWorker::configForDifficulty(
+        ComputerGameSettings::BuiltinDifficulty::Strong, 400, 0);
+    QVERIFY(lowTime.maxMilliseconds <= 100);
+}
+
+void GameControllerTest::testBuiltinEngineGameWithoutExternalEngine() {
+    GameController controller;
+    QVERIFY(!controller.isEngineConnected());
+
+    QSignalSpy stateSpy(&controller, &GameController::computerGameStateChanged);
+    QSignalSpy humanTurnSpy(&controller, &GameController::humanTurnBegan);
+    QSignalSpy computerTurnSpy(&controller, &GameController::computerTurnBegan);
+    QSignalSpy incrementSpy(&controller, &GameController::clockIncrementGranted);
+    QSignalSpy finishedSpy(&controller, &GameController::gameFinished);
+
+    ComputerGameSettings settings;
+    settings.useBuiltinEngine = true;
+    // Beginner skips the opening book so the worker thread is exercised right away.
+    settings.builtinDifficulty = ComputerGameSettings::BuiltinDifficulty::Beginner;
+    settings.enginePlaysWhite = false;
+    settings.engineName =
+        ComputerGameSettings::builtinEngineDisplayName(settings.builtinDifficulty);
+    settings.timeLimitMilliseconds = 300000;
+    settings.incrementMilliseconds = 2000;
+
+    controller.startComputerGame(settings);
+
+    QVERIFY(controller.isComputerGameActive());
+    QVERIFY(controller.isUsingBuiltinOpponent());
+    QCOMPARE(stateSpy.count(), 1);
+    QCOMPARE(humanTurnSpy.count(), 1);
+
+    // Human plays 1. e4; the built-in engine must search on its worker thread
+    // and answer with a legal move.
+    QVERIFY(controller.requestMove({6, 4}, {4, 4}));
+    QCOMPARE(computerTurnSpy.count(), 1);
+    QTRY_COMPARE_WITH_TIMEOUT(humanTurnSpy.count(), 2, 5000);
+    QCOMPARE(controller.uciMoves().size(), 2);
+    QCOMPARE(controller.rules().currentPlayer(), Rules::Color::White);
+    QCOMPARE(incrementSpy.count(), 2);
+
+    // Take-back removes both the human's move and the built-in engine's reply.
+    QVERIFY(controller.canTakeBack());
+    QVERIFY(controller.takeBack());
+    QCOMPARE(controller.uciMoves().size(), 0);
+    QVERIFY(controller.isComputerGameActive());
+
+    // Resigning ends the built-in game cleanly.
+    QVERIFY(controller.canResign());
+    controller.resign();
+    QVERIFY(!controller.isComputerGameActive());
+    QVERIFY(!controller.isUsingBuiltinOpponent());
+    QCOMPARE(finishedSpy.count(), 1);
+    QCOMPARE(finishedSpy.first().at(0).toString(), QStringLiteral("0-1"));
 }
 
 QTEST_GUILESS_MAIN(GameControllerTest)

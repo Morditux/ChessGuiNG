@@ -5,3 +5,4 @@ cmake-build-debug/
 *.user
 _CPack_Packages/
 *.deb
+*.nnue

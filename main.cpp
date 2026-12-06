@@ -5,6 +5,7 @@
 
 #include "chessboard.h"
 #include "mainwindow.h"
+#include "nnue.h"
 
 int main(int argc, char *argv[]) {
     QApplication a(argc, argv);
@@ -25,6 +26,13 @@ int main(int argc, char *argv[]) {
             break;
         }
         delete translator;
+    }
+
+    // Load the Stockfish 16 NNUE network when present next to the executable
+    // (or in the build directory). Falls back to classical HeuristicEval if absent.
+    const QString defaultNnue = Nnue::findDefaultNetworkPath();
+    if (!defaultNnue.isEmpty()) {
+        Nnue::loadActiveNetwork(defaultNnue);
     }
 
     MainWindow w;

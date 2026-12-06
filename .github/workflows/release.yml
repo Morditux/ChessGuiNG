@@ -170,6 +170,7 @@ jobs:
               "onnxruntime.dll",
               "onnxruntime_providers_shared.dll",
               "model\chess-tiles-v2.onnx",
+              "model\nn-5af11540bbfe.nnue",
               "platforms\qwindows.dll",
               "LICENSE",
               "THIRD_PARTY_NOTICES.md",
@@ -290,6 +291,7 @@ jobs:
 
           test -f "$app/Contents/MacOS/ChessGui"
           test -f "$app/Contents/MacOS/model/chess-tiles-v2.onnx"
+          test -f "$app/Contents/MacOS/model/nn-5af11540bbfe.nnue"
           test -f "$app/Contents/Frameworks/libonnxruntime.dylib"
           file "$app/Contents/MacOS/ChessGui" | grep -q 'arm64'
           otool -L "$app/Contents/MacOS/ChessGui"
@@ -308,6 +310,7 @@ jobs:
           for required_file in \
               "$package_root/ChessGui.app/Contents/MacOS/ChessGui" \
               "$package_root/ChessGui.app/Contents/MacOS/model/chess-tiles-v2.onnx" \
+              "$package_root/ChessGui.app/Contents/MacOS/model/nn-5af11540bbfe.nnue" \
               "$package_root/ChessGui.app/Contents/Frameworks/libonnxruntime.dylib" \
               "$package_root/LICENSE" \
               "$package_root/THIRD_PARTY_NOTICES.md" \
@@ -442,6 +445,7 @@ jobs:
 
           cp "$install_root/bin/ChessGui" "$package_root/"
           cp "$install_root/bin/model/chess-tiles-v2.onnx" "$package_root/model/"
+          cp "$install_root/bin/model/nn-5af11540bbfe.nnue" "$package_root/model/"
           cp -a "$ONNXRUNTIME_ROOT"/lib/libonnxruntime*.so* "$package_root/lib/"
 
           for plugin_dir in platforms iconengines imageformats tls xcbglintegrations; do
@@ -509,6 +513,7 @@ jobs:
               "$package_root/ChessGui.sh" \
               "$package_root/qt.conf" \
               "$package_root/model/chess-tiles-v2.onnx" \
+              "$package_root/model/nn-5af11540bbfe.nnue" \
               "$package_root/plugins/platforms/libqxcb.so" \
               "$package_root/LICENSE" \
               "$package_root/THIRD_PARTY_NOTICES.md" \
@@ -559,6 +564,7 @@ jobs:
 
           cp "$package_root/ChessGui" "$appdir/usr/bin/ChessGui"
           cp "$package_root/model/chess-tiles-v2.onnx" "$appdir/usr/bin/model/"
+          cp "$package_root/model/nn-5af11540bbfe.nnue" "$appdir/usr/bin/model/"
           cp -a "$package_root"/lib/. "$appdir/usr/lib/"
           cp -a "$package_root"/plugins/. "$appdir/usr/plugins/"
 

@@ -1,4 +1,4 @@
-// Settings for a game played against the UCI engine.
+// Settings for a game played against a UCI engine or the built-in engine.
 
 #include "computergamesettings.h"
 
@@ -17,6 +17,49 @@ QString pgnValue(QString value) {
 }
 
 } // namespace
+
+QString ComputerGameSettings::builtinDifficultyKey(BuiltinDifficulty difficulty) {
+    switch (difficulty) {
+    case BuiltinDifficulty::Beginner:
+        return QStringLiteral("beginner");
+    case BuiltinDifficulty::Intermediate:
+        return QStringLiteral("intermediate");
+    case BuiltinDifficulty::Club:
+        return QStringLiteral("club");
+    case BuiltinDifficulty::Strong:
+        return QStringLiteral("strong");
+    }
+    return QStringLiteral("club");
+}
+
+ComputerGameSettings::BuiltinDifficulty
+ComputerGameSettings::builtinDifficultyFromKey(const QString &key) {
+    const QString normalized = key.trimmed().toLower();
+    if (normalized == QStringLiteral("beginner")) {
+        return BuiltinDifficulty::Beginner;
+    }
+    if (normalized == QStringLiteral("intermediate")) {
+        return BuiltinDifficulty::Intermediate;
+    }
+    if (normalized == QStringLiteral("strong")) {
+        return BuiltinDifficulty::Strong;
+    }
+    return BuiltinDifficulty::Club;
+}
+
+QString ComputerGameSettings::builtinEngineDisplayName(BuiltinDifficulty difficulty) {
+    switch (difficulty) {
+    case BuiltinDifficulty::Beginner:
+        return QStringLiteral("ChessGui (Beginner)");
+    case BuiltinDifficulty::Intermediate:
+        return QStringLiteral("ChessGui (Intermediate)");
+    case BuiltinDifficulty::Club:
+        return QStringLiteral("ChessGui (Club)");
+    case BuiltinDifficulty::Strong:
+        return QStringLiteral("ChessGui (Strong)");
+    }
+    return QStringLiteral("ChessGui");
+}
 
 QString ComputerGameSettings::pgnTimeControl() const {
     const qint64 baseSeconds = std::max<qint64>(0, timeLimitMilliseconds) / 1000;

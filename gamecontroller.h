@@ -26,6 +26,7 @@
 #include "uciengine.h"
 #include "uciparser.h"
 
+class BuiltinEngineWorker;
 class ChessGatewayClient;
 class CurveWorker;
 class QThread;
@@ -243,6 +244,7 @@ public:
 
     [[nodiscard]] bool isComputerGameActive() const;
     [[nodiscard]] bool isComputerGamePending() const;
+    [[nodiscard]] bool isUsingBuiltinOpponent() const;
     [[nodiscard]] bool isComputerMovePreviewEnabled() const;
     [[nodiscard]] bool isRecommendedMovePreviewEnabled() const;
     [[nodiscard]] Rules::Color computerColor() const;
@@ -285,6 +287,12 @@ signals:
                                int quiescenceDepth);
     void positionEvaluationRequested(quint64 requestId, const QString &fen,
                                      int depth, int quiescenceDepth);
+    // Internal plumbing to the built-in opponent worker on its own thread.
+    void builtinSearchRequested(quint64 requestId, const QString &initialFen,
+                                const QStringList &uciMoves,
+                                ComputerGameSettings::BuiltinDifficulty difficulty,
+                                qint64 remainingMilliseconds,
+                                qint64 incrementMilliseconds);
     // Emitted whenever the whole-game curve gains or loses a point.
     void evaluationCurveChanged();
     void statusMessage(const QString &message);
@@ -321,6 +329,9 @@ private:
     void stopEngineAnalysis();
     void startEngineTimedSearch(qint64 whiteTimeMilliseconds,
                                 qint64 blackTimeMilliseconds);
+    void cancelBuiltinSearch();
+    void onBuiltinMoveReady(quint64 requestId, const QString &uciMove);
+    void onBuiltinSearchFailed(quint64 requestId, const QString &reason);
     void beginComputerGame();
     void startComputerTurn();
     void finishComputerGame(const QString &result, const QString &message);
@@ -425,6 +436,9 @@ private:
     int evaluationDepth_ = HeuristicEval::DefaultSearchDepth;
     QThread *curveThread_ = nullptr;
     CurveWorker *curveWorker_ = nullptr;
+    QThread *builtinThread_ = nullptr;
+    BuiltinEngineWorker *builtinWorker_ = nullptr;
+    quint64 builtinRequestId_ = 0;
     quint64 curveRequestId_ = 0;
     quint64 evaluationRequestId_ = 0;
     bool curveComputing_ = false;

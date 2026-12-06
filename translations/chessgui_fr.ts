@@ -174,7 +174,66 @@ Imprécisions %3 — erreurs %4 — gaffes %5</translation>
     </message>
 </context>
 <context>
+    <name>BuiltinEngineWorker</name>
+    <message>
+        <source>Could not replay the current position for the built-in engine.</source>
+        <translation>Impossible de rejouer la position actuelle pour le moteur intégré.</translation>
+    </message>
+    <message>
+        <source>The built-in engine could not find a legal move.</source>
+        <translation>Le moteur intégré n&apos;a trouvé aucun coup légal.</translation>
+    </message>
+</context>
+<context>
     <name>ComputerGameDialog</name>
+    <message>
+        <source>UCI engine — %1</source>
+        <translation>Moteur UCI — %1</translation>
+    </message>
+    <message>
+        <source>Built-in engine (ChessGui)</source>
+        <translation>Moteur intégré (ChessGui)</translation>
+    </message>
+    <message>
+        <source>Choose between the loaded UCI engine and the built-in opponent</source>
+        <translation>Choisissez entre le moteur UCI chargé et l&apos;adversaire intégré</translation>
+    </message>
+    <message>
+        <source>Opponent:</source>
+        <translation>Adversaire :</translation>
+    </message>
+    <message>
+        <source>Beginner (~1000 Elo)</source>
+        <translation>Débutant (~1000 Elo)</translation>
+    </message>
+    <message>
+        <source>Intermediate (~1500 Elo)</source>
+        <translation>Intermédiaire (~1500 Elo)</translation>
+    </message>
+    <message>
+        <source>Club (~1900 Elo)</source>
+        <translation>Club (~1900 Elo)</translation>
+    </message>
+    <message>
+        <source>Strong (~2100 Elo)</source>
+        <translation>Fort (~2100 Elo)</translation>
+    </message>
+    <message>
+        <source>Playing strength of the built-in opponent</source>
+        <translation>Niveau de jeu de l&apos;adversaire intégré</translation>
+    </message>
+    <message>
+        <source>Difficulty:</source>
+        <translation>Difficulté :</translation>
+    </message>
+    <message>
+        <source>The game will use the built-in ChessGui engine (no external UCI engine required).</source>
+        <translation>La partie utilisera le moteur intégré ChessGui (aucun moteur UCI externe requis).</translation>
+    </message>
+    <message>
+        <source>No external UCI engine is loaded: the game will use the built-in ChessGui engine.</source>
+        <translation>Aucun moteur UCI externe n&apos;est chargé : la partie utilisera le moteur intégré ChessGui.</translation>
+    </message>
     <message>
         <location filename="../computergamedialog.cpp" line="20"/>
         <source>Play against computer</source>

@@ -4,6 +4,7 @@
 
 #include "appconfig.h"
 
+#include "computergamesettings.h"
 #include "evalparamfields.h"
 
 #include <QCoreApplication>
@@ -193,6 +194,10 @@ bool AppConfig::load() {
                                                 analysisMultiPv_).toInt(), 8);
     auditDepth_ = qBound(1, settings.value(QStringLiteral("auditDepth"),
                                            auditDepth_).toInt(), 99);
+    builtinDifficulty_ = ComputerGameSettings::builtinDifficultyKey(
+        ComputerGameSettings::builtinDifficultyFromKey(
+            settings.value(QStringLiteral("builtinDifficulty"),
+                           builtinDifficulty_).toString()));
     settings.endGroup();
 
     // One key per weight that differs from the default, written and read
@@ -310,6 +315,7 @@ bool AppConfig::save() const {
     settings.setValue(QStringLiteral("analysisDepth"), analysisDepth_);
     settings.setValue(QStringLiteral("analysisMultiPv"), analysisMultiPv_);
     settings.setValue(QStringLiteral("auditDepth"), auditDepth_);
+    settings.setValue(QStringLiteral("builtinDifficulty"), builtinDifficulty_);
     settings.endGroup();
 
     settings.beginGroup(QStringLiteral("Evaluation"));
@@ -669,6 +675,15 @@ void AppConfig::setAuditDepth(int depth) {
     auditDepth_ = qBound(1, depth, 99);
 }
 
+QString AppConfig::builtinDifficulty() const {
+    return builtinDifficulty_;
+}
+
+void AppConfig::setBuiltinDifficulty(const QString &difficulty) {
+    builtinDifficulty_ = ComputerGameSettings::builtinDifficultyKey(
+        ComputerGameSettings::builtinDifficultyFromKey(difficulty));
+}
+
 void AppConfig::resetToDefaults() {
     uciEnginePath_.clear();
     uciEngineOptions_.clear();
@@ -701,6 +716,7 @@ void AppConfig::resetToDefaults() {
     analysisDepth_ = 0;
     analysisMultiPv_ = 1;
     auditDepth_ = 18;
+    builtinDifficulty_ = QStringLiteral("club");
     evalParams_ = HeuristicEval::EvalParams{};
     evalParamsWereReset_ = false;
     evalSearchThreads_ = 0;

@@ -137,6 +137,11 @@ public:
     [[nodiscard]] int auditDepth() const;
     void setAuditDepth(int depth);
 
+    // Selected difficulty key for the built-in opponent ("beginner",
+    // "intermediate", "club", or "strong").
+    [[nodiscard]] QString builtinDifficulty() const;
+    void setBuiltinDifficulty(const QString &difficulty);
+
     // Weights of the heuristic evaluator, restored into HeuristicEval at
     // startup and written back when the settings dialog is accepted. Fields
     // missing from the file keep their calibrated default.
@@ -200,6 +205,7 @@ private:
     int analysisDepth_ = 0;
     int analysisMultiPv_ = 1;
     int auditDepth_ = 18;
+    QString builtinDifficulty_ = QStringLiteral("club");
     HeuristicEval::EvalParams evalParams_;
     bool evalParamsWereReset_ = false;
     int evalSearchThreads_ = 0;

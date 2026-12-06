@@ -1653,24 +1653,31 @@ void MainWindow::setWhiteToMove(bool whiteToMove) {
 }
 
 void MainWindow::playAgainstComputer() {
-    if (!gameController_->isEngineConnected() &&
-        !gameController_->hasRemoteEngine()) {
-        QMessageBox::information(
-            this,
-            tr("Play against computer"),
-            tr("Load and start a UCI engine before starting a game."));
+    const bool externalAvailable =
+        gameController_->isEngineConnected() ||
+        gameController_->hasRemoteEngine();
+    const ComputerGameSettings::BuiltinDifficulty savedDifficulty =
+        ComputerGameSettings::builtinDifficultyFromKey(
+            config_.builtinDifficulty());
+
+    ComputerGameDialog dialog(currentEngineName(), externalAvailable,
+                              savedDifficulty, this);
+    if (dialog.exec() != QDialog::Accepted) {
         return;
     }
 
-    ComputerGameDialog dialog(currentEngineName(), this);
-    if (dialog.exec() != QDialog::Accepted) {
-        return;
+    const ComputerGameSettings settings = dialog.settings();
+    if (settings.useBuiltinEngine) {
+        config_.setBuiltinDifficulty(
+            ComputerGameSettings::builtinDifficultyKey(
+                settings.builtinDifficulty));
+        config_.save();
     }
 
     whitePendulum_->stop();
     blackPendulum_->stop();
     clearLoadedPgnSource();
-    gameController_->startComputerGame(dialog.settings());
+    gameController_->startComputerGame(settings);
 }
 
 void MainWindow::loadUciEngine() {

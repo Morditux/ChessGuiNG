@@ -1308,6 +1308,34 @@ void RulesTest::testComputerGameDialogSettings() {
     QCOMPARE(custom.timeLimitMilliseconds, 42LL * 60000);
     QCOMPARE(custom.incrementMilliseconds, 7000LL);
     QCOMPARE(custom.pgnTimeControl(), QStringLiteral("2520+7"));
+    QVERIFY(!custom.useBuiltinEngine);
+
+    // Switching to the built-in engine enables the difficulty selector and
+    // updates the default PGN engine name.
+    QVERIFY(dialog.opponentCombo() != nullptr);
+    QVERIFY(dialog.difficultyCombo() != nullptr);
+    QCOMPARE(dialog.opponentCombo()->count(), 2);
+    QVERIFY(!dialog.difficultyCombo()->isEnabled());
+
+    dialog.opponentCombo()->setCurrentIndex(1);
+    QVERIFY(dialog.difficultyCombo()->isEnabled());
+    dialog.difficultyCombo()->setCurrentIndex(3); // Strong
+    const ComputerGameSettings builtinSettings = dialog.settings();
+    QVERIFY(builtinSettings.useBuiltinEngine);
+    QCOMPARE(builtinSettings.builtinDifficulty,
+             ComputerGameSettings::BuiltinDifficulty::Strong);
+    QCOMPARE(builtinSettings.engineName, QStringLiteral("ChessGui (Strong)"));
+
+    // Without an external UCI engine, only the built-in opponent is offered.
+    ComputerGameDialog offlineDialog(
+        QString(), false, ComputerGameSettings::BuiltinDifficulty::Beginner);
+    QCOMPARE(offlineDialog.opponentCombo()->count(), 1);
+    QVERIFY(offlineDialog.difficultyCombo()->isEnabled());
+    const ComputerGameSettings offlineSettings = offlineDialog.settings();
+    QVERIFY(offlineSettings.useBuiltinEngine);
+    QCOMPARE(offlineSettings.builtinDifficulty,
+             ComputerGameSettings::BuiltinDifficulty::Beginner);
+    QCOMPARE(offlineSettings.engineName, QStringLiteral("ChessGui (Beginner)"));
 
     // Leaving the custom entry restores the preset controls.
     timeControl->setCurrentIndex(4);

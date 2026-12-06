@@ -8,6 +8,7 @@
 
 #include <functional>
 
+#include "builtinengineworker.h"
 #include "curveworker.h"
 
 #include "gatewayclient.h"
@@ -59,6 +60,19 @@ GameController::GameController(QObject *parent)
             &GameController::onEvaluationReady);
     curveThread_->start();
 
+    builtinThread_ = new QThread(this);
+    builtinWorker_ = new BuiltinEngineWorker;
+    builtinWorker_->moveToThread(builtinThread_);
+    connect(builtinThread_, &QThread::finished, builtinWorker_,
+            &QObject::deleteLater);
+    connect(this, &GameController::builtinSearchRequested, builtinWorker_,
+            &BuiltinEngineWorker::findBestMove);
+    connect(builtinWorker_, &BuiltinEngineWorker::bestMoveReady, this,
+            &GameController::onBuiltinMoveReady);
+    connect(builtinWorker_, &BuiltinEngineWorker::searchFailed, this,
+            &GameController::onBuiltinSearchFailed);
+    builtinThread_->start();
+
     requestEvaluationCurve();
     connect(engine_, &EngineBackend::stateChanged,
             this, [this](EngineBackend::State) { handleEngineStateChanged(); });
@@ -88,6 +102,13 @@ GameController::GameController(QObject *parent)
 }
 
 GameController::~GameController() {
+    if (builtinWorker_ != nullptr) {
+        builtinWorker_->stop();
+    }
+    if (builtinThread_ != nullptr) {
+        builtinThread_->quit();
+        builtinThread_->wait();
+    }
     if (curveWorker_ != nullptr) {
         // Thread safe and non-blocking: the worker polls this while it
         // searches, so the thread stops in milliseconds instead of after a
@@ -112,10 +133,12 @@ void GameController::handleEngineStateChanged() {
         if (auditActive_) {
             finishGameAudit(false, tr("Game analysis stopped because the engine disconnected."));
         }
-        pendingComputerGameStart_ = false;
+        if (!pendingComputerGameSettings_.useBuiltinEngine) {
+            pendingComputerGameStart_ = false;
+        }
         pendingAnalysisStart_ = false;
         pendingGatewaySelection_ = false;
-        if (computerGameActive_) {
+        if (computerGameActive_ && !computerGameSettings_.useBuiltinEngine) {
             finishComputerGame(QStringLiteral("*"),
                                tr("The engine disconnected."));
         }
@@ -227,6 +250,7 @@ bool GameController::loadFen(const QString &fen, const QString &description) {
         return false;
     }
 
+    cancelBuiltinSearch();
     computerGameActive_ = false;
     pendingComputerGameStart_ = false;
     computerGameStarted_ = false;
@@ -264,6 +288,7 @@ bool GameController::loadFen(const QString &fen, const QString &description) {
 }
 
 void GameController::newGame() {
+    cancelBuiltinSearch();
     computerGameActive_ = false;
     pendingComputerGameStart_ = false;
     computerGameStarted_ = false;
@@ -308,6 +333,7 @@ bool GameController::loadPgn(const QString &pgnContent) {
         return false;
     }
 
+    cancelBuiltinSearch();
     computerGameActive_ = false;
     pendingComputerGameStart_ = false;
     computerGameStarted_ = false;
@@ -722,6 +748,7 @@ bool GameController::takeBack() {
     }
 
     const bool resumeAnalysis = !computerGameActive_ && isEngineAnalyzing();
+    cancelBuiltinSearch();
     stopEngineAnalysis();
     clearMovePreviews();
 
@@ -763,7 +790,7 @@ bool GameController::takeBack() {
 
     if (computerGameActive_) {
         emit humanTurnBegan();
-        if (isEngineConnected()) {
+        if (!computerGameSettings_.useBuiltinEngine && isEngineConnected()) {
             sendPositionToEngine();
             startMovePreviewAnalysis();
         }
@@ -840,10 +867,19 @@ bool GameController::requestMove(Rules::Position from, Rules::Position to,
 }
 
 void GameController::startComputerGame(const ComputerGameSettings &settings) {
+    cancelBuiltinSearch();
     pendingComputerGameSettings_ = settings;
     pendingComputerGameStart_ = true;
     computerGameActive_ = false;
     pendingAnalysisStart_ = false;
+
+    if (settings.useBuiltinEngine) {
+        if (isEngineAnalyzing()) {
+            stopEngineAnalysis();
+        }
+        beginComputerGame();
+        return;
+    }
 
     if (isEngineAnalyzing()) {
         stopEngineAnalysis();
@@ -1653,6 +1689,10 @@ bool GameController::isComputerGamePending() const {
     return pendingComputerGameStart_;
 }
 
+bool GameController::isUsingBuiltinOpponent() const {
+    return computerGameActive_ && computerGameSettings_.useBuiltinEngine;
+}
+
 bool GameController::isComputerMovePreviewEnabled() const {
     return computerMovePreviewEnabled_;
 }
@@ -1696,8 +1736,37 @@ EngineBackend *GameController::activeBackendForCommands() const {
     return backend != nullptr && backend->isOperational() ? backend : nullptr;
 }
 
+void GameController::cancelBuiltinSearch() {
+    const quint64 previousId = builtinRequestId_;
+    ++builtinRequestId_;
+    if (builtinWorker_ != nullptr && previousId != 0) {
+        builtinWorker_->cancelRequest(previousId);
+    }
+}
+
+void GameController::onBuiltinMoveReady(quint64 requestId,
+                                        const QString &uciMove) {
+    if (requestId != builtinRequestId_ || !computerGameActive_ ||
+        !computerGameSettings_.useBuiltinEngine ||
+        rules_.currentPlayer() != computerColor_) {
+        return;
+    }
+    onEngineTimedMove(uciMove, QString());
+}
+
+void GameController::onBuiltinSearchFailed(quint64 requestId,
+                                           const QString &reason) {
+    if (requestId != builtinRequestId_ || !computerGameActive_ ||
+        !computerGameSettings_.useBuiltinEngine) {
+        return;
+    }
+    finishComputerGame(QStringLiteral("*"), reason);
+}
+
 void GameController::beginComputerGame() {
-    if (!pendingComputerGameStart_ || !isEngineConnected()) {
+    if (!pendingComputerGameStart_ ||
+        (!pendingComputerGameSettings_.useBuiltinEngine &&
+         !isEngineConnected())) {
         return;
     }
 
@@ -1709,6 +1778,8 @@ void GameController::beginComputerGame() {
     computerColor_ = computerGameSettings_.enginePlaysWhite
                          ? Rules::Color::White
                          : Rules::Color::Black;
+    whiteRemainingMs_ = computerGameSettings_.timeLimitMilliseconds;
+    blackRemainingMs_ = computerGameSettings_.timeLimitMilliseconds;
 
     rules_.reset();
     historyPrefix_.clear();
@@ -1740,33 +1811,57 @@ void GameController::beginComputerGame() {
 }
 
 void GameController::startComputerTurn() {
-    if (!computerGameActive_ || !isEngineConnected() ||
+    if (!computerGameActive_ ||
         rules_.currentPlayer() != computerColor_) {
         return;
     }
-
-    if (const auto bookMove = book_.pickMove(rules_); bookMove.has_value()) {
-        if (!recordMove(*bookMove)) {
-            finishComputerGame(
-                QStringLiteral("*"),
-                tr("The opening book returned an invalid move."));
-            return;
-        }
-
-        if (finishGameIfOver()) {
-            return;
-        }
-
-        sendPositionToEngine();
-
-        emit humanTurnBegan();
-        emit statusMessage(tr("Your turn (opening book)."));
-        startMovePreviewAnalysis();
+    if (!computerGameSettings_.useBuiltinEngine && !isEngineConnected()) {
         return;
+    }
+
+    const bool allowBook =
+        !computerGameSettings_.useBuiltinEngine ||
+        BuiltinEngineWorker::usesOpeningBook(
+            computerGameSettings_.builtinDifficulty);
+
+    if (allowBook) {
+        if (const auto bookMove = book_.pickMove(rules_); bookMove.has_value()) {
+            if (!recordMove(*bookMove)) {
+                finishComputerGame(
+                    QStringLiteral("*"),
+                    tr("The opening book returned an invalid move."));
+                return;
+            }
+
+            if (finishGameIfOver()) {
+                return;
+            }
+
+            if (!computerGameSettings_.useBuiltinEngine) {
+                sendPositionToEngine();
+            }
+
+            emit humanTurnBegan();
+            emit statusMessage(tr("Your turn (opening book)."));
+            startMovePreviewAnalysis();
+            return;
+        }
     }
 
     emit computerTurnBegan();
     emit statusMessage(tr("Computer is thinking…"));
+
+    if (computerGameSettings_.useBuiltinEngine) {
+        const quint64 requestId = ++builtinRequestId_;
+        const qint64 remainingMs = computerColor_ == Rules::Color::White
+                                       ? whiteRemainingMs_
+                                       : blackRemainingMs_;
+        emit builtinSearchRequested(
+            requestId, initialFen_, uciMoves_,
+            computerGameSettings_.builtinDifficulty, remainingMs,
+            computerGameSettings_.incrementMilliseconds);
+        return;
+    }
 
     sendPositionToEngine();
     startEngineTimedSearch(whiteRemainingMs_, blackRemainingMs_);
@@ -1778,6 +1873,7 @@ void GameController::finishComputerGame(const QString &result,
         return;
     }
 
+    cancelBuiltinSearch();
     computerGameActive_ = false;
     pendingComputerGameStart_ = false;
     clearMovePreviews();
@@ -1794,7 +1890,8 @@ void GameController::finishComputerGame(const QString &result,
 }
 
 void GameController::startMovePreviewAnalysis() {
-    if (!computerGameActive_ || !isEngineConnected() ||
+    if (!computerGameActive_ || computerGameSettings_.useBuiltinEngine ||
+        !isEngineConnected() ||
         rules_.currentPlayer() == computerColor_ ||
         (!computerMovePreviewEnabled_ && !recommendedMovePreviewEnabled_)) {
         return;

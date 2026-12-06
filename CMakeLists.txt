@@ -82,6 +82,51 @@ set(CHESSGUI_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/assets/models/chess-tiles-v2.onn
 set(CHESSGUI_BUILD_MODEL "${CMAKE_CURRENT_BINARY_DIR}/model/chess-tiles-v2.onnx")
 configure_file("${CHESSGUI_MODEL}" "${CHESSGUI_BUILD_MODEL}" COPYONLY)
 
+# Optional Stockfish 16 HalfKAv2_hm NNUE network (CC0 1.0 public domain).
+option(CHESSGUI_DOWNLOAD_NNUE
+        "Download the CC0 Stockfish 16 NNUE network during CMake configure" ON)
+set(CHESSGUI_NNUE_FILENAME "nn-5af11540bbfe.nnue")
+set(CHESSGUI_NNUE_URL
+        "https://tests.stockfishchess.org/api/nn/${CHESSGUI_NNUE_FILENAME}")
+set(CHESSGUI_NNUE_SHA256
+        "5af11540bbfefcb54e38c5dd000cab4b469dfa7599a1d55be5d2722c20a8929b")
+set(CHESSGUI_NNUE_FILE "" CACHE FILEPATH
+        "Optional local path to a Stockfish 16 HalfKAv2_hm .nnue file")
+set(CHESSGUI_BUILD_NNUE
+        "${CMAKE_CURRENT_BINARY_DIR}/model/${CHESSGUI_NNUE_FILENAME}")
+
+if (CHESSGUI_NNUE_FILE AND EXISTS "${CHESSGUI_NNUE_FILE}")
+    configure_file("${CHESSGUI_NNUE_FILE}" "${CHESSGUI_BUILD_NNUE}" COPYONLY)
+elseif (CHESSGUI_DOWNLOAD_NNUE)
+    set(_nnue_needs_download TRUE)
+    if (EXISTS "${CHESSGUI_BUILD_NNUE}")
+        file(SHA256 "${CHESSGUI_BUILD_NNUE}" _nnue_existing_sha256)
+        if (_nnue_existing_sha256 STREQUAL "${CHESSGUI_NNUE_SHA256}")
+            set(_nnue_needs_download FALSE)
+        endif()
+    endif()
+    if (_nnue_needs_download)
+        message(STATUS "Downloading Stockfish 16 NNUE network (${CHESSGUI_NNUE_FILENAME})...")
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/model")
+        file(DOWNLOAD
+                "${CHESSGUI_NNUE_URL}"
+                "${CHESSGUI_BUILD_NNUE}"
+                EXPECTED_HASH "SHA256=${CHESSGUI_NNUE_SHA256}"
+                SHOW_PROGRESS
+                TLS_VERIFY ON
+                STATUS _nnue_download_status
+        )
+        list(GET _nnue_download_status 0 _nnue_status_code)
+        list(GET _nnue_download_status 1 _nnue_status_msg)
+        if (NOT _nnue_status_code EQUAL 0)
+            file(REMOVE "${CHESSGUI_BUILD_NNUE}")
+            message(WARNING
+                    "Could not download ${CHESSGUI_NNUE_FILENAME} (${_nnue_status_msg}). "
+                    "Building with classical heuristic evaluation fallback.")
+        endif()
+    endif()
+endif()
+
 set(app_icon "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/chessgui.png")
 set_source_files_properties("${app_icon}" PROPERTIES
         QT_RESOURCE_ALIAS "icons/chessgui.png"
@@ -105,6 +150,8 @@ add_library(chesscore OBJECT
         appconfig.h
         book.cpp
         book.h
+        builtinengineworker.cpp
+        builtinengineworker.h
         computergamesettings.cpp
         computergamesettings.h
         craftyhashkeys.h
@@ -130,6 +177,8 @@ add_library(chesscore OBJECT
         heuristicsearch.h
         kpkbitbase.cpp
         kpkbitbase.h
+        nnue.cpp
+        nnue.h
         pgnannotations.cpp
         pgnannotations.h
         pgnfile.cpp
@@ -143,6 +192,10 @@ add_library(chesscore OBJECT
 )
 target_include_directories(chesscore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(chesscore PUBLIC Qt6::Core Qt6::Gui Qt6::Network)
+target_compile_definitions(chesscore PUBLIC
+        CHESSGUI_NNUE_FILENAME="${CHESSGUI_NNUE_FILENAME}"
+        CHESSGUI_BUILD_NNUE_PATH="${CHESSGUI_BUILD_NNUE}"
+)
 
 # The opening book resource is embedded once here and is available to every
 # target linking chesscore.
@@ -304,6 +357,10 @@ if (APPLE)
     install(FILES "${CHESSGUI_MODEL}"
             DESTINATION "ChessGui.app/Contents/MacOS/model"
     )
+    install(FILES "${CHESSGUI_BUILD_NNUE}"
+            DESTINATION "ChessGui.app/Contents/MacOS/model"
+            OPTIONAL
+    )
     if (ONNXRUNTIME_ROOT)
         install(DIRECTORY "${ONNXRUNTIME_ROOT}/lib/"
                 DESTINATION "ChessGui.app/Contents/Frameworks"
@@ -317,6 +374,10 @@ else()
     )
     install(FILES "${CHESSGUI_MODEL}"
             DESTINATION ${CMAKE_INSTALL_BINDIR}/model
+    )
+    install(FILES "${CHESSGUI_BUILD_NNUE}"
+            DESTINATION ${CMAKE_INSTALL_BINDIR}/model
+            OPTIONAL
     )
 endif()
 if (WIN32)
@@ -410,6 +471,12 @@ if (TARGET Qt6::Test AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     )
     target_link_libraries(HeuristicEvalTest PRIVATE chesscore Qt6::Test)
     add_test(NAME HeuristicEvalTest COMMAND HeuristicEvalTest)
+
+    qt_add_executable(NnueTest
+            tests/nnue_test.cpp
+    )
+    target_link_libraries(NnueTest PRIVATE chesscore Qt6::Test)
+    add_test(NAME NnueTest COMMAND NnueTest)
 
     qt_add_executable(UciParserTest
             tests/uciparser_test.cpp
