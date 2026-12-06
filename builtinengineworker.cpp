@@ -151,9 +151,23 @@ std::optional<Rules::Move> BuiltinEngineWorker::chooseMove(
 
     // When randomness is disabled, or when a forced mate is on the board, play
     // the engine's best move directly.
+    if (!primary.bestMove.has_value()) {
+        // Under heavy CPU load or very low remaining time, the time budget may
+        // expire before the first iteration completes. Fall back to a fast
+        // 1-ply search without a time limit so a legal position never fails.
+        const HeuristicEval::SearchResult fallback =
+            HeuristicEval::search(position, 1, 0);
+        if (fallback.bestMove.has_value()) {
+            return fallback.bestMove;
+        }
+        const std::vector<Rules::Move> fallbackMoves = collectLegalMoves(position);
+        return fallbackMoves.empty()
+                   ? std::nullopt
+                   : std::optional<Rules::Move>(fallbackMoves.front());
+    }
+
     if (config.randomnessCp <= 0 || primary.mateIn.has_value() ||
-        std::abs(primary.centipawns) >= MateAvoidRandomThreshold ||
-        !primary.bestMove.has_value()) {
+        std::abs(primary.centipawns) >= MateAvoidRandomThreshold) {
         return primary.bestMove;
     }
 
