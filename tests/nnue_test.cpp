@@ -7,6 +7,8 @@
 
 #include <QTemporaryFile>
 
+#include <cstring>
+
 #include "fastboard.h"
 #include "heuristiceval.h"
 #include "nnue.h"
@@ -21,7 +23,8 @@ private slots:
     void testLoadAndEvaluateReferencePositions();
     void testColorSymmetry();
     void testIncrementalUpdateMatchesFullRefresh();
-    void testSearchWithActiveNetwork();
+    void testFinnyTableAndFusedPerspectiveMatchFullRefresh();
+    void testSimdBackendAndMultiPlySearch();
 };
 
 void NnueTest::testInvalidFileIsRejected() {
@@ -172,7 +175,74 @@ void NnueTest::testIncrementalUpdateMatchesFullRefresh() {
     }
 }
 
-void NnueTest::testSearchWithActiveNetwork() {
+void NnueTest::testFinnyTableAndFusedPerspectiveMatchFullRefresh() {
+    const QString path = Nnue::findDefaultNetworkPath();
+    if (path.isEmpty()) {
+        QSKIP("Stockfish 16 NNUE file not present.");
+    }
+
+    Nnue::Network net;
+    QVERIFY(net.loadFromFile(path));
+
+    Rules rules;
+    QVERIFY(rules.loadFen(QStringLiteral(
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")));
+    HeuristicSearch::FastBoard pos = HeuristicSearch::FastBoard::fromRules(rules);
+
+    Nnue::FinnyTable finny;
+    Nnue::Accumulator cachedAcc;
+    net.refreshPerspectiveWithCache(pos, 0, cachedAcc, finny);
+    net.refreshPerspectiveWithCache(pos, 1, cachedAcc, finny);
+
+    Nnue::Accumulator refAcc;
+    net.refreshAccumulator(pos, refAcc);
+    QCOMPARE(cachedAcc.values, refAcc.values);
+    QCOMPARE(cachedAcc.psqt, refAcc.psqt);
+
+    // Exercise king moves across buckets, across horizontal mirror boundary
+    // (d1 <-> e1), castling, and FinnyTable cache hits/diffs, verifying
+    // FinnyTable + fused updatePerspective stay bit-exact with refreshPerspective.
+    const char *uciSeq[] = {
+        "e1g1", "e8c8", "f1e1", "d8e8", "g1f1", "c8d8", "f1g1", "d8c8"};
+    for (const char *uci : uciSeq) {
+        const auto parsed = UciParser::parseMove(QString::fromLatin1(uci));
+        QVERIFY(parsed.has_value());
+        const HeuristicSearch::FastMove fm = HeuristicSearch::toFastMove(*parsed);
+        const auto movingColor =
+            static_cast<HeuristicSearch::FastColor>(pos.sideToMove);
+        HeuristicSearch::FastUndo undo;
+        QVERIFY(pos.makeMove(fm, undo));
+        const Nnue::DirtyUpdate update =
+            Nnue::buildDirtyUpdate(fm, undo, movingColor);
+
+        Nnue::Accumulator nextAcc;
+        for (int p = 0; p < 2; ++p) {
+            if (update.kingMoved[p]) {
+                net.refreshPerspectiveWithCache(pos, p, nextAcc, finny);
+            } else {
+                net.updatePerspective(pos.kingSq[p], p, cachedAcc, update,
+                                      nextAcc);
+            }
+        }
+        net.refreshAccumulator(pos, refAcc);
+        QVERIFY2(nextAcc.values == refAcc.values, uci);
+        QVERIFY2(nextAcc.psqt == refAcc.psqt, uci);
+        cachedAcc = nextAcc;
+    }
+}
+
+void NnueTest::testSimdBackendAndMultiPlySearch() {
+    const char *backend = Nnue::activeSimdBackend();
+    QVERIFY(backend != nullptr);
+    QVERIFY(std::strlen(backend) > 0);
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_cpu_supports("avx2")) {
+        QCOMPARE(QString::fromLatin1(backend), QStringLiteral("AVX2"));
+    }
+#endif
+#endif
+
     const QString path = Nnue::findDefaultNetworkPath();
     if (path.isEmpty()) {
         QSKIP("Stockfish 16 NNUE file not present.");
@@ -198,7 +268,7 @@ void NnueTest::testSearchWithActiveNetwork() {
     // Multi-ply search on the starting position returns a valid move and reasonable score.
     Rules start;
     const HeuristicEval::SearchResult startResult =
-        HeuristicEval::search(start, 4, 4);
+        HeuristicEval::search(start, 6, 4);
     QVERIFY(startResult.bestMove.has_value());
     QVERIFY(start.isValidMove(*startResult.bestMove));
     QVERIFY(startResult.centipawns > -150 && startResult.centipawns < 150);

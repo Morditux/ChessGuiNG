@@ -67,6 +67,8 @@ GameController::GameController(QObject *parent)
             &QObject::deleteLater);
     connect(this, &GameController::builtinSearchRequested, builtinWorker_,
             &BuiltinEngineWorker::findBestMove);
+    connect(this, &GameController::builtinPonderRequested, builtinWorker_,
+            &BuiltinEngineWorker::startPonder);
     connect(builtinWorker_, &BuiltinEngineWorker::bestMoveReady, this,
             &GameController::onBuiltinMoveReady);
     connect(builtinWorker_, &BuiltinEngineWorker::searchFailed, this,
@@ -856,6 +858,7 @@ bool GameController::requestMove(Rules::Position from, Rules::Position to,
     }
 
     if (computerGameActive_) {
+        cancelBuiltinSearch();
         if (!finishGameIfOver()) {
             startComputerTurn();
         }
@@ -936,6 +939,11 @@ void GameController::onEngineTimedMove(const QString &bestMove,
 
     emit humanTurnBegan();
     emit statusMessage(tr("Your turn."));
+    if (computerGameActive_ && computerGameSettings_.useBuiltinEngine &&
+        computerGameSettings_.builtinDifficulty ==
+            ComputerGameSettings::BuiltinDifficulty::Strong) {
+        startBuiltinPonder(ponder);
+    }
     QTimer::singleShot(0, this, [this] {
         startMovePreviewAnalysis();
     });
@@ -1744,14 +1752,26 @@ void GameController::cancelBuiltinSearch() {
     }
 }
 
+void GameController::startBuiltinPonder(const QString &ponderMove) {
+    if (!computerGameActive_ || !computerGameSettings_.useBuiltinEngine ||
+        computerGameSettings_.builtinDifficulty !=
+            ComputerGameSettings::BuiltinDifficulty::Strong ||
+        rules_.currentPlayer() == computerColor_) {
+        return;
+    }
+    const quint64 requestId = ++builtinRequestId_;
+    emit builtinPonderRequested(requestId, initialFen_, uciMoves_, ponderMove);
+}
+
 void GameController::onBuiltinMoveReady(quint64 requestId,
-                                        const QString &uciMove) {
+                                        const QString &uciMove,
+                                        const QString &ponderMove) {
     if (requestId != builtinRequestId_ || !computerGameActive_ ||
         !computerGameSettings_.useBuiltinEngine ||
         rules_.currentPlayer() != computerColor_) {
         return;
     }
-    onEngineTimedMove(uciMove, QString());
+    onEngineTimedMove(uciMove, ponderMove);
 }
 
 void GameController::onBuiltinSearchFailed(quint64 requestId,
@@ -1843,6 +1863,11 @@ void GameController::startComputerTurn() {
 
             emit humanTurnBegan();
             emit statusMessage(tr("Your turn (opening book)."));
+            if (computerGameActive_ && computerGameSettings_.useBuiltinEngine &&
+                computerGameSettings_.builtinDifficulty ==
+                    ComputerGameSettings::BuiltinDifficulty::Strong) {
+                startBuiltinPonder(QString());
+            }
             startMovePreviewAnalysis();
             return;
         }

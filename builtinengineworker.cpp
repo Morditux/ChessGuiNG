@@ -8,7 +8,6 @@
 #include <QRandomGenerator>
 
 #include <algorithm>
-#include <limits>
 #include <vector>
 
 #include "uciparser.h"
@@ -17,33 +16,32 @@ namespace {
 
 constexpr int MateAvoidRandomThreshold = HeuristicEval::MateScore - 512;
 
-std::vector<Rules::Move> collectLegalMoves(const Rules &position) {
-    std::vector<Rules::Move> result;
-    const Rules::Color side = position.currentPlayer();
-    for (int row = 0; row < 8; ++row) {
-        for (int col = 0; col < 8; ++col) {
-            const Rules::Position from{row, col};
-            const auto piece = position.pieceAt(from);
-            if (!piece.has_value() || piece->color != side) {
-                continue;
-            }
-            const auto destinations = position.legalMoves(from);
-            for (const Rules::Position &to : destinations) {
-                const bool isPromotion =
-                    piece->type == Rules::PieceType::Pawn &&
-                    (to.row == 0 || to.row == 7);
-                if (isPromotion) {
-                    result.push_back({from, to, Rules::PieceType::Queen});
-                    result.push_back({from, to, Rules::PieceType::Rook});
-                    result.push_back({from, to, Rules::PieceType::Bishop});
-                    result.push_back({from, to, Rules::PieceType::Knight});
-                } else {
-                    result.push_back({from, to, Rules::PieceType::None});
-                }
-            }
+std::optional<Rules::Move> firstLegalMove(const Rules &position) {
+    Rules::Move moves[256];
+    const int count = position.generatePseudoLegalMoves(moves, 256);
+    Rules probe = position.detachedCopy();
+    for (int i = 0; i < count; ++i) {
+        Rules::Undo undo;
+        if (probe.makeMove(moves[i], undo)) {
+            probe.unmakeMove(moves[i], undo);
+            return moves[i];
         }
     }
-    return result;
+    return std::nullopt;
+}
+
+bool replayPosition(const QString &initialFen, const QStringList &uciMoves,
+                    Rules &position) {
+    if (initialFen.isEmpty() || !position.loadFen(initialFen)) {
+        position.reset();
+    }
+    for (const QString &uci : uciMoves) {
+        const auto move = UciParser::parseMove(uci);
+        if (!move.has_value() || !position.tryMove(*move)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -66,6 +64,7 @@ BuiltinEngineWorker::SearchConfig BuiltinEngineWorker::configForDifficulty(
     case ComputerGameSettings::BuiltinDifficulty::Beginner:
         config.maxDepth = 2;
         config.quiescenceDepth = 2;
+        config.softMilliseconds = 80;
         config.maxMilliseconds = 150;
         config.useBook = false;
         config.randomnessCp = 120;
@@ -73,25 +72,29 @@ BuiltinEngineWorker::SearchConfig BuiltinEngineWorker::configForDifficulty(
     case ComputerGameSettings::BuiltinDifficulty::Intermediate:
         config.maxDepth = 4;
         config.quiescenceDepth = 4;
+        config.softMilliseconds = 250;
         config.maxMilliseconds = 500;
         config.useBook = true;
         config.randomnessCp = 0;
         break;
     case ComputerGameSettings::BuiltinDifficulty::Club:
-        config.maxDepth = 6;
+        config.maxDepth = 8;
         config.quiescenceDepth = 6;
+        config.softMilliseconds = 700;
         config.maxMilliseconds = 1500;
         config.useBook = true;
         config.randomnessCp = 0;
         break;
     case ComputerGameSettings::BuiltinDifficulty::Strong: {
-        config.maxDepth = 12;
+        config.maxDepth = 24;
         config.quiescenceDepth = 8;
-        const qint64 budget = safeRemaining > 0
-                                  ? (safeRemaining / 25) + (safeIncrement * 3) / 4
-                                  : 1500;
+        const qint64 optimum = safeRemaining > 0
+                                   ? (safeRemaining / 30) + (safeIncrement * 3) / 4
+                                   : 1200;
+        config.softMilliseconds =
+            static_cast<int>(std::clamp<qint64>(optimum, 150, 2500));
         config.maxMilliseconds =
-            static_cast<int>(std::clamp<qint64>(budget, 200, 4000));
+            static_cast<int>(std::clamp<qint64>(optimum * 3, 250, 5000));
         config.useBook = true;
         config.randomnessCp = 0;
         break;
@@ -104,6 +107,8 @@ BuiltinEngineWorker::SearchConfig BuiltinEngineWorker::configForDifficulty(
         const int clockCap =
             static_cast<int>(std::max<qint64>(50, safeRemaining / 4));
         config.maxMilliseconds = std::min(config.maxMilliseconds, clockCap);
+        config.softMilliseconds =
+            std::min(config.softMilliseconds, config.maxMilliseconds);
     }
 
     return config;
@@ -129,8 +134,9 @@ void BuiltinEngineWorker::endRequest(quint64 requestId) {
 }
 
 HeuristicEval::SearchLimits BuiltinEngineWorker::limitsFor(
-    quint64 requestId, int maxMilliseconds) const {
+    quint64 requestId, int softMilliseconds, int maxMilliseconds) const {
     HeuristicEval::SearchLimits limits;
+    limits.softMilliseconds = softMilliseconds;
     limits.maxMilliseconds = maxMilliseconds;
     limits.shouldStop = [this, requestId] {
         return stopRequested_.load(std::memory_order_relaxed) ||
@@ -139,18 +145,47 @@ HeuristicEval::SearchLimits BuiltinEngineWorker::limitsFor(
     return limits;
 }
 
-std::optional<Rules::Move> BuiltinEngineWorker::chooseMove(
+std::pair<std::optional<Rules::Move>, std::optional<Rules::Move>>
+BuiltinEngineWorker::chooseMove(
     const Rules &position, const SearchConfig &config,
     const HeuristicEval::SearchLimits &limits) const {
+    if (config.randomnessCp > 0) {
+        const std::vector<HeuristicEval::ScoredRootMove> scored =
+            HeuristicEval::scoreRootMoves(position, config.maxDepth,
+                                          config.quiescenceDepth, limits);
+        if (limits.shouldStop && limits.shouldStop()) {
+            return {std::nullopt, std::nullopt};
+        }
+        if (!scored.empty()) {
+            const int bestScore = scored.front().centipawns;
+            if (std::abs(bestScore) >= MateAvoidRandomThreshold ||
+                scored.size() == 1) {
+                return {scored.front().move, std::nullopt};
+            }
+            std::vector<Rules::Move> pool;
+            pool.reserve(scored.size());
+            for (const auto &entry : scored) {
+                if (entry.centipawns >= bestScore - config.randomnessCp) {
+                    pool.push_back(entry.move);
+                }
+            }
+            if (!pool.empty()) {
+                const std::size_t index = static_cast<std::size_t>(
+                    QRandomGenerator::global()->bounded(
+                        static_cast<quint32>(pool.size())));
+                return {pool.at(index), std::nullopt};
+            }
+            return {scored.front().move, std::nullopt};
+        }
+    }
+
     const HeuristicEval::SearchResult primary =
         HeuristicEval::search(position, config.maxDepth,
                               config.quiescenceDepth, limits);
     if (limits.shouldStop && limits.shouldStop()) {
-        return std::nullopt;
+        return {std::nullopt, std::nullopt};
     }
 
-    // When randomness is disabled, or when a forced mate is on the board, play
-    // the engine's best move directly.
     if (!primary.bestMove.has_value()) {
         // Under heavy CPU load or very low remaining time, the time budget may
         // expire before the first iteration completes. Fall back to a fast
@@ -158,80 +193,16 @@ std::optional<Rules::Move> BuiltinEngineWorker::chooseMove(
         const HeuristicEval::SearchResult fallback =
             HeuristicEval::search(position, 1, 0);
         if (fallback.bestMove.has_value()) {
-            return fallback.bestMove;
+            return {fallback.bestMove, std::nullopt};
         }
-        const std::vector<Rules::Move> fallbackMoves = collectLegalMoves(position);
-        return fallbackMoves.empty()
-                   ? std::nullopt
-                   : std::optional<Rules::Move>(fallbackMoves.front());
+        return {firstLegalMove(position), std::nullopt};
     }
 
-    if (config.randomnessCp <= 0 || primary.mateIn.has_value() ||
-        std::abs(primary.centipawns) >= MateAvoidRandomThreshold) {
-        return primary.bestMove;
+    std::optional<Rules::Move> ponderMove;
+    if (primary.principalVariation.size() >= 2) {
+        ponderMove = primary.principalVariation[1];
     }
-
-    // Beginner variety: score each legal move with a 1-ply reply search and
-    // pick randomly among the candidates within `randomnessCp` of the best.
-    const std::vector<Rules::Move> legalMoves = collectLegalMoves(position);
-    if (legalMoves.size() <= 1) {
-        return primary.bestMove;
-    }
-
-    const int sideSign =
-        position.currentPlayer() == Rules::Color::White ? 1 : -1;
-    struct Candidate {
-        Rules::Move move;
-        int score = 0;
-    };
-    std::vector<Candidate> candidates;
-    candidates.reserve(legalMoves.size());
-    int bestScore = std::numeric_limits<int>::min();
-
-    for (const Rules::Move &move : legalMoves) {
-        if (limits.shouldStop && limits.shouldStop()) {
-            return std::nullopt;
-        }
-        Rules next = position;
-        if (!next.tryMove(move)) {
-            continue;
-        }
-        const int childDepth = std::max(1, config.maxDepth - 1);
-        const HeuristicEval::SearchResult reply =
-            HeuristicEval::search(next, childDepth, config.quiescenceDepth, limits);
-        if (limits.shouldStop && limits.shouldStop()) {
-            return std::nullopt;
-        }
-        const int moverScore = sideSign * reply.centipawns;
-        bestScore = std::max(bestScore, moverScore);
-        candidates.push_back({move, moverScore});
-    }
-
-    if (candidates.empty()) {
-        return primary.bestMove;
-    }
-
-    // Avoid blundering into a forced mate when a safe move exists.
-    if (bestScore >= MateAvoidRandomThreshold) {
-        return primary.bestMove;
-    }
-
-    std::vector<Rules::Move> pool;
-    pool.reserve(candidates.size());
-    for (const Candidate &candidate : candidates) {
-        if (candidate.score >= bestScore - config.randomnessCp) {
-            pool.push_back(candidate.move);
-        }
-    }
-
-    if (pool.empty()) {
-        return primary.bestMove;
-    }
-
-    const std::size_t index =
-        static_cast<std::size_t>(QRandomGenerator::global()->bounded(
-            static_cast<quint32>(pool.size())));
-    return pool.at(index);
+    return {primary.bestMove, ponderMove};
 }
 
 void BuiltinEngineWorker::findBestMove(
@@ -241,28 +212,20 @@ void BuiltinEngineWorker::findBestMove(
     beginRequest(requestId);
 
     Rules position;
-    if (initialFen.isEmpty() || !position.loadFen(initialFen)) {
-        position.reset();
-    }
-
-    for (const QString &uci : uciMoves) {
-        const auto move = UciParser::parseMove(uci);
-        if (!move.has_value() || !position.tryMove(*move)) {
-            endRequest(requestId);
-            emit searchFailed(
-                requestId,
-                tr("Could not replay the current position for the built-in engine."));
-            return;
-        }
+    if (!replayPosition(initialFen, uciMoves, position)) {
+        endRequest(requestId);
+        emit searchFailed(
+            requestId,
+            tr("Could not replay the current position for the built-in engine."));
+        return;
     }
 
     const SearchConfig config = configForDifficulty(
         difficulty, remainingMilliseconds, incrementMilliseconds);
     const HeuristicEval::SearchLimits limits =
-        limitsFor(requestId, config.maxMilliseconds);
+        limitsFor(requestId, config.softMilliseconds, config.maxMilliseconds);
 
-    const std::optional<Rules::Move> bestMove =
-        chooseMove(position, config, limits);
+    const auto [bestMove, ponderMove] = chooseMove(position, config, limits);
     const bool wasCancelled = stopRequested_.load(std::memory_order_relaxed) ||
                               activeRequest_.load(std::memory_order_relaxed) !=
                                   requestId;
@@ -282,7 +245,37 @@ void BuiltinEngineWorker::findBestMove(
 
     const QString uciText = UciParser::toUciMove(
         bestMove->from, bestMove->to, bestMove->promotion);
-    emit bestMoveReady(requestId, uciText);
+    const QString ponderText =
+        ponderMove.has_value()
+            ? UciParser::toUciMove(ponderMove->from, ponderMove->to,
+                                   ponderMove->promotion)
+            : QString();
+    emit bestMoveReady(requestId, uciText, ponderText);
+}
+
+void BuiltinEngineWorker::startPonder(quint64 requestId,
+                                      const QString &initialFen,
+                                      const QStringList &uciMoves,
+                                      const QString &ponderMove) {
+    beginRequest(requestId);
+
+    Rules position;
+    if (!replayPosition(initialFen, uciMoves, position)) {
+        endRequest(requestId);
+        return;
+    }
+    if (!ponderMove.isEmpty()) {
+        const auto parsedPonder = UciParser::parseMove(ponderMove);
+        if (parsedPonder.has_value()) {
+            position.tryMove(*parsedPonder);
+        }
+    }
+
+    HeuristicEval::SearchLimits limits = limitsFor(requestId, 0, 8000);
+    limits.singleThreaded = true;
+    (void)HeuristicEval::search(position, 16, 8, limits);
+
+    endRequest(requestId);
 }
 
 void BuiltinEngineWorker::cancelRequest(quint64 requestId) {

@@ -26,8 +26,9 @@ class BuiltinEngineWorker : public QObject {
 
 public:
     struct SearchConfig {
-        int maxDepth = 6;
+        int maxDepth = 8;
         int quiescenceDepth = 6;
+        int softMilliseconds = 0;
         int maxMilliseconds = 1500;
         bool useBook = true;
         // When positive, legal moves within this centipawn window of the best
@@ -57,24 +58,31 @@ public slots:
                       qint64 remainingMilliseconds,
                       qint64 incrementMilliseconds);
 
+    // Optional background pondering in Strong mode during the human's turn.
+    // Warms the shared transposition table and exits cleanly when cancelled.
+    void startPonder(quint64 requestId, const QString &initialFen,
+                     const QStringList &uciMoves,
+                     const QString &ponderMove);
+
     // Direct thread-safe cancellation (atomic flags only).
     void cancelRequest(quint64 requestId);
     void stop();
     [[nodiscard]] bool isBusy() const;
 
 signals:
-    void bestMoveReady(quint64 requestId, const QString &uciMove);
+    void bestMoveReady(quint64 requestId, const QString &uciMove,
+                       const QString &ponderMove);
     void searchCancelled(quint64 requestId);
     void searchFailed(quint64 requestId, const QString &reason);
 
 private:
     void beginRequest(quint64 requestId);
     void endRequest(quint64 requestId);
-    [[nodiscard]] HeuristicEval::SearchLimits limitsFor(quint64 requestId,
-                                                        int maxMilliseconds) const;
-    [[nodiscard]] std::optional<Rules::Move> chooseMove(
-        const Rules &position, const SearchConfig &config,
-        const HeuristicEval::SearchLimits &limits) const;
+    [[nodiscard]] HeuristicEval::SearchLimits limitsFor(
+        quint64 requestId, int softMilliseconds, int maxMilliseconds) const;
+    [[nodiscard]] std::pair<std::optional<Rules::Move>, std::optional<Rules::Move>>
+    chooseMove(const Rules &position, const SearchConfig &config,
+               const HeuristicEval::SearchLimits &limits) const;
 
     std::atomic<quint64> activeRequest_{0};
     std::atomic<bool> stopRequested_{false};

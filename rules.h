@@ -157,6 +157,9 @@ public:
     [[nodiscard]] bool isThreefoldRepetition() const;
     [[nodiscard]] bool isFiftyMoveRule() const;
     [[nodiscard]] int halfmoveClock() const { return halfmoveClock_; }
+    [[nodiscard]] const std::vector<quint64> &repetitionHistory() const {
+        return repetitionHistory_;
+    }
     [[nodiscard]] bool isDraw() const;
 
     // Material-only description of a position, shared by the draw tests. The

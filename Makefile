@@ -9,7 +9,7 @@ BUILD_TYPE ?= Release
 BREW_PREFIX ?= /opt/homebrew
 APP_BIN = $(BUILD_DIR)/$(SERVICE)
 
-.PHONY: help install configure build test run run-offscreen clean
+.PHONY: help install configure build pgo test run run-offscreen clean
 
 # ── Environment ──────────────────────────────────────────────────────────────
 
@@ -51,6 +51,13 @@ $(BUILD_DIR)/CMakeCache.txt:
 build: | $(BUILD_DIR)/CMakeCache.txt ## Compile ChessGui and test executables
 	@echo "Building ChessGui..."
 	cmake --build $(BUILD_DIR) --parallel
+
+pgo: ## Build with Profile-Guided Optimization using evalprobe bench
+	cmake -S . -B $(BUILD_DIR)-pgo -DCMAKE_BUILD_TYPE=Release -DCHESSGUI_BUILD_TOOLS=ON -DCHESSGUI_PGO=GENERATE
+	cmake --build $(BUILD_DIR)-pgo --parallel --target evalprobe
+	./$(BUILD_DIR)-pgo/evalprobe bench
+	cmake -S . -B $(BUILD_DIR)-pgo -DCMAKE_BUILD_TYPE=Release -DCHESSGUI_BUILD_TOOLS=ON -DCHESSGUI_PGO=USE
+	cmake --build $(BUILD_DIR)-pgo --parallel --target $(SERVICE) evalprobe
 
 # ── Test · Run ───────────────────────────────────────────────────────────────
 

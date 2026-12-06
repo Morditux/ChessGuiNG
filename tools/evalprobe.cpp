@@ -16,8 +16,10 @@
 //
 
 #include "evalparamfields.h"
+#include "fastboard.h"
 #include "heuristiceval.h"
 #include "kpkbitbase.h"
+#include "nnue.h"
 #include "rules.h"
 
 #include <QCoreApplication>
@@ -218,6 +220,57 @@ int benchCommand() {
                           Clock::now() - start).count();
     std::printf("evaluateCentipawns: %.2f us per call (%d calls, checksum %lld)\n",
                 us / Calls, Calls, sink);
+
+    const QString nnuePath = Nnue::findDefaultNetworkPath();
+    if (!nnuePath.isEmpty() && Nnue::loadActiveNetwork(nnuePath)) {
+        const auto net = Nnue::activeNetwork();
+        std::printf("\nNNUE (%s):\n", Nnue::activeSimdBackend());
+        std::printf("%-12s %5s %10s %8s %9s %7s  %s\n", "position", "depth",
+                    "nodes", "ms", "knodes/s", "score", "move");
+        for (const BenchPosition &position : BenchPositions) {
+            Rules posRules;
+            if (!posRules.loadFen(QString::fromLatin1(position.fen))) {
+                continue;
+            }
+            for (int depth = 4; depth <= 6; ++depth) {
+                HeuristicEval::clearSearchCache();
+                const auto s = Clock::now();
+                const auto res = HeuristicEval::search(posRules, depth);
+                const double ms = std::chrono::duration<double, std::milli>(
+                                      Clock::now() - s).count();
+                const QString move =
+                    res.bestMove ? Rules::toUci(*res.bestMove) : QString();
+                std::printf("%-12s %5d %10d %8.0f %9.0f %+7d  %s\n",
+                            position.label, depth, res.nodes, ms,
+                            ms > 0 ? res.nodes / ms : 0.0, res.centipawns,
+                            move.toLatin1().constData());
+            }
+        }
+        const HeuristicSearch::FastBoard fb =
+            HeuristicSearch::FastBoard::fromRules(rules);
+        long long nnueSink = 0;
+        const auto ns = Clock::now();
+        for (int i = 0; i < Calls; ++i) {
+            nnueSink += net->evaluateBoard(fb);
+        }
+        const double nus = std::chrono::duration<double, std::micro>(
+                               Clock::now() - ns).count();
+        std::printf("nnue evaluateBoard: %.2f us per call (%d calls, checksum %lld)\n",
+                    nus / Calls, Calls, nnueSink);
+
+        Nnue::Accumulator acc;
+        net->refreshAccumulator(fb, acc);
+        long long incSink = 0;
+        const auto is = Clock::now();
+        for (int i = 0; i < Calls; ++i) {
+            incSink += net->evaluateFromAccumulator(fb, acc);
+        }
+        const double ius = std::chrono::duration<double, std::micro>(
+                               Clock::now() - is).count();
+        std::printf("nnue evaluateFromAccumulator: %.2f us per call (%d calls, checksum %lld)\n",
+                    ius / Calls, Calls, incSink);
+        Nnue::unloadActiveNetwork();
+    }
     return 0;
 }
 

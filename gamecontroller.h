@@ -293,6 +293,9 @@ signals:
                                 ComputerGameSettings::BuiltinDifficulty difficulty,
                                 qint64 remainingMilliseconds,
                                 qint64 incrementMilliseconds);
+    void builtinPonderRequested(quint64 requestId, const QString &initialFen,
+                                const QStringList &uciMoves,
+                                const QString &ponderMove);
     // Emitted whenever the whole-game curve gains or loses a point.
     void evaluationCurveChanged();
     void statusMessage(const QString &message);
@@ -330,7 +333,9 @@ private:
     void startEngineTimedSearch(qint64 whiteTimeMilliseconds,
                                 qint64 blackTimeMilliseconds);
     void cancelBuiltinSearch();
-    void onBuiltinMoveReady(quint64 requestId, const QString &uciMove);
+    void startBuiltinPonder(const QString &ponderMove);
+    void onBuiltinMoveReady(quint64 requestId, const QString &uciMove,
+                            const QString &ponderMove);
     void onBuiltinSearchFailed(quint64 requestId, const QString &reason);
     void beginComputerGame();
     void startComputerTurn();

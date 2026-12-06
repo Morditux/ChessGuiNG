@@ -8,6 +8,53 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTORCC ON)
 
+# Interprocedural Optimization (LTO/IPO) for Release builds.
+option(CHESSGUI_ENABLE_LTO
+        "Enable Interprocedural Optimization (IPO/LTO) in Release builds" ON)
+if (CHESSGUI_ENABLE_LTO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT _chessgui_ipo_ok OUTPUT _chessgui_ipo_err)
+    if (_chessgui_ipo_ok)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO ON)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL ON)
+    else()
+        message(STATUS "IPO/LTO is not supported by this toolchain: ${_chessgui_ipo_err}")
+    endif()
+endif()
+
+# Optional Profile-Guided Optimization (PGO) workflow: OFF, GENERATE, or USE.
+set(CHESSGUI_PGO "OFF" CACHE STRING
+        "Profile-Guided Optimization mode: OFF, GENERATE, or USE")
+set_property(CACHE CHESSGUI_PGO PROPERTY STRINGS OFF GENERATE USE)
+set(CHESSGUI_PGO_DIR "${CMAKE_BINARY_DIR}/pgo" CACHE PATH
+        "Directory for PGO profile data")
+string(TOUPPER "${CHESSGUI_PGO}" _chessgui_pgo_mode)
+if (_chessgui_pgo_mode STREQUAL "GENERATE")
+    file(MAKE_DIRECTORY "${CHESSGUI_PGO_DIR}")
+    if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        add_compile_options("-fprofile-generate=${CHESSGUI_PGO_DIR}")
+        add_link_options("-fprofile-generate=${CHESSGUI_PGO_DIR}")
+    elseif (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        add_compile_options("-fprofile-instr-generate=${CHESSGUI_PGO_DIR}/chessgui-%m.profraw")
+        add_link_options("-fprofile-instr-generate=${CHESSGUI_PGO_DIR}/chessgui-%m.profraw")
+    elseif (MSVC)
+        add_compile_options(/GL)
+        add_link_options(/LTCG:PGINSTRUMENT)
+    endif()
+elseif (_chessgui_pgo_mode STREQUAL "USE")
+    if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        add_compile_options("-fprofile-use=${CHESSGUI_PGO_DIR}" -fprofile-correction)
+        add_link_options("-fprofile-use=${CHESSGUI_PGO_DIR}" -fprofile-correction)
+    elseif (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        add_compile_options("-fprofile-instr-use=${CHESSGUI_PGO_DIR}/chessgui.profdata")
+        add_link_options("-fprofile-instr-use=${CHESSGUI_PGO_DIR}/chessgui.profdata")
+    elseif (MSVC)
+        add_compile_options(/GL)
+        add_link_options(/LTCG:PGOPTIMIZE)
+    endif()
+endif()
+
 find_package(Qt6 6.8 REQUIRED COMPONENTS
         Core
         Gui

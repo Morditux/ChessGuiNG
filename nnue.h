@@ -12,9 +12,11 @@
 #include <QString>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <vector>
+#include <new>
+#include <utility>
 
 namespace Nnue {
 
@@ -35,10 +37,86 @@ inline constexpr int L3 = 32;
 inline constexpr int PsqtBuckets = 8;
 inline constexpr int LayerStacks = 8;
 
+// Cache-line aligned contiguous buffer for SIMD-friendly weight storage.
+template <typename T, std::size_t Alignment = 64>
+class AlignedBuffer {
+public:
+    AlignedBuffer() = default;
+    ~AlignedBuffer() { clear(); }
+
+    AlignedBuffer(const AlignedBuffer &) = delete;
+    AlignedBuffer &operator=(const AlignedBuffer &) = delete;
+
+    AlignedBuffer(AlignedBuffer &&other) noexcept
+        : data_(std::exchange(other.data_, nullptr)),
+          size_(std::exchange(other.size_, 0)) {}
+
+    AlignedBuffer &operator=(AlignedBuffer &&other) noexcept {
+        if (this != &other) {
+            clear();
+            data_ = std::exchange(other.data_, nullptr);
+            size_ = std::exchange(other.size_, 0);
+        }
+        return *this;
+    }
+
+    void resize(std::size_t count) {
+        clear();
+        if (count == 0) {
+            return;
+        }
+        void *mem = ::operator new(count * sizeof(T), std::align_val_t{Alignment});
+        data_ = static_cast<T *>(mem);
+        size_ = count;
+    }
+
+    void clear() noexcept {
+        if (data_ != nullptr) {
+            ::operator delete(data_, std::align_val_t{Alignment});
+            data_ = nullptr;
+            size_ = 0;
+        }
+    }
+
+    [[nodiscard]] T *data() noexcept { return data_; }
+    [[nodiscard]] const T *data() const noexcept { return data_; }
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+
+private:
+    T *data_ = nullptr;
+    std::size_t size_ = 0;
+};
+
 struct alignas(64) Accumulator {
     std::array<std::array<std::int16_t, L1>, 2> values{};
     std::array<std::array<std::int32_t, PsqtBuckets>, 2> psqt{};
     std::array<bool, 2> valid{false, false};
+};
+
+// Per-(perspective, kingBucket, mirror) accumulator cache ("Finny table") so
+// king moves only apply the board piece diff since the last visit to that bucket.
+struct alignas(64) FinnyEntry {
+    alignas(64) std::array<std::int16_t, L1> values{};
+    alignas(64) std::array<std::int32_t, PsqtBuckets> psqt{};
+    std::array<HeuristicSearch::Bitboard, 2> byColor{};
+    std::array<HeuristicSearch::Bitboard, 7> byType{};
+    bool valid = false;
+};
+
+struct FinnyTable {
+    const class Network *owner = nullptr;
+    // Indexed by [perspective 0..1][mirror * 32 + kingBucket] (64 entries/persp).
+    std::array<std::array<FinnyEntry, 64>, 2> entries{};
+
+    void clear() {
+        owner = nullptr;
+        for (auto &perspEntries : entries) {
+            for (auto &entry : perspEntries) {
+                entry.valid = false;
+            }
+        }
+    }
 };
 
 // Describes a single piece-delta change produced by a move on FastBoard so the
@@ -64,6 +142,10 @@ struct DirtyUpdate {
     const HeuristicSearch::FastUndo &undo,
     HeuristicSearch::FastColor movingColor);
 
+// Returns the name of the runtime-selected SIMD backend
+// ("AVX2", "SSE4.1", "NEON-DotProd", "NEON", or "Scalar").
+[[nodiscard]] const char *activeSimdBackend();
+
 class Network {
 public:
     Network() = default;
@@ -82,6 +164,18 @@ public:
                             int perspective, Accumulator &acc) const;
     void refreshAccumulator(const HeuristicSearch::FastBoard &pos,
                             Accumulator &acc) const;
+
+    // Cached king-bucket refresh using a worker's FinnyTable.
+    void refreshPerspectiveWithCache(const HeuristicSearch::FastBoard &pos,
+                                     int perspective, Accumulator &acc,
+                                     FinnyTable &cache) const;
+
+    // Incrementally updates a single perspective using a fused copy+sub+add pass.
+    // `kingSq` must be `pos.kingSq[perspective]` and `!update.kingMoved[perspective]`.
+    void updatePerspective(int kingSq, int perspective,
+                           const Accumulator &src,
+                           const DirtyUpdate &update,
+                           Accumulator &dst) const;
 
     // Incrementally updates `dst` from `src` given `update` and the resulting
     // board `pos` (needed for king squares if a perspective requires refresh).
@@ -110,8 +204,12 @@ private:
     struct LayerStack {
         alignas(64) std::array<std::int32_t, L2Padded> fc0Bias{};
         alignas(64) std::array<std::int8_t, L2Padded * L1> fc0Weight{};
+        // Column-packed [L1/4][L2Padded][4] for sparse 4-byte block matmul.
+        alignas(64) std::array<std::int8_t, (L1 / 4) * L2Padded * 4> fc0WeightCol{};
         alignas(64) std::array<std::int32_t, L3> fc1Bias{};
         alignas(64) std::array<std::int8_t, L3 * L2Input> fc1Weight{};
+        // Column-packed [L2Input/4][L3][4] for SIMD matmul.
+        alignas(64) std::array<std::int8_t, (L2Input / 4) * L3 * 4> fc1WeightCol{};
         std::int32_t fc2Bias = 0;
         alignas(64) std::array<std::int8_t, L3> fc2Weight{};
     };
@@ -121,9 +219,9 @@ private:
     QString description_;
 
     alignas(64) std::array<std::int16_t, L1> ftBiases_{};
-    // Flat buffers: [InputDimensions * L1] and [InputDimensions * PsqtBuckets].
-    std::vector<std::int16_t> ftWeights_;
-    std::vector<std::int32_t> psqtWeights_;
+    // Flat 64-byte aligned buffers: [InputDimensions * L1] and [InputDimensions * PsqtBuckets].
+    AlignedBuffer<std::int16_t, 64> ftWeights_;
+    AlignedBuffer<std::int32_t, 64> psqtWeights_;
     std::array<LayerStack, LayerStacks> stacks_{};
 };
 

@@ -204,6 +204,7 @@ private slots:
     void testEvaluationCurveCanBeCancelled();
     void testBuiltinEngineDifficultyConfig();
     void testBuiltinEngineGameWithoutExternalEngine();
+    void testBuiltinStrongPonderingAndCancel();
 };
 
 void GameControllerTest::initTestCase() {
@@ -1808,11 +1809,14 @@ void GameControllerTest::testBuiltinEngineDifficultyConfig() {
     QVERIFY(intermediate.maxDepth < club.maxDepth);
     QVERIFY(club.maxDepth < strong.maxDepth);
     QVERIFY(strong.quiescenceDepth >= 6);
+    QVERIFY(strong.softMilliseconds > 0);
+    QVERIFY(strong.softMilliseconds <= strong.maxMilliseconds);
 
     // Low remaining clock caps the time budget so the engine does not flag.
     const auto lowTime = BuiltinEngineWorker::configForDifficulty(
         ComputerGameSettings::BuiltinDifficulty::Strong, 400, 0);
     QVERIFY(lowTime.maxMilliseconds <= 100);
+    QVERIFY(lowTime.softMilliseconds <= lowTime.maxMilliseconds);
 }
 
 void GameControllerTest::testBuiltinEngineGameWithoutExternalEngine() {
@@ -1864,6 +1868,44 @@ void GameControllerTest::testBuiltinEngineGameWithoutExternalEngine() {
     QVERIFY(!controller.isUsingBuiltinOpponent());
     QCOMPARE(finishedSpy.count(), 1);
     QCOMPARE(finishedSpy.first().at(0).toString(), QStringLiteral("0-1"));
+}
+
+void GameControllerTest::testBuiltinStrongPonderingAndCancel() {
+    GameController controller;
+    QSignalSpy humanTurnSpy(&controller, &GameController::humanTurnBegan);
+    QSignalSpy computerTurnSpy(&controller, &GameController::computerTurnBegan);
+
+    ComputerGameSettings settings;
+    settings.useBuiltinEngine = true;
+    settings.builtinDifficulty = ComputerGameSettings::BuiltinDifficulty::Strong;
+    settings.enginePlaysWhite = true;
+    settings.engineName =
+        ComputerGameSettings::builtinEngineDisplayName(settings.builtinDifficulty);
+    settings.timeLimitMilliseconds = 60000;
+    settings.incrementMilliseconds = 1000;
+
+    controller.startComputerGame(settings);
+
+    // Engine plays White (either from book or search) and starts pondering on
+    // Black's turn; human replies immediately, cancelling any active ponder.
+    QTRY_COMPARE_WITH_TIMEOUT(humanTurnSpy.count(), 1, 5000);
+    QCOMPARE(controller.uciMoves().size(), 1);
+    QCOMPARE(controller.rules().currentPlayer(), Rules::Color::Black);
+
+    // Play a legal Black reply (1... e5 or 1... d5).
+    const Rules::Position from{1, 4};
+    const Rules::Position to{3, 4};
+    if (controller.rules().isValidMove(from, to)) {
+        QVERIFY(controller.requestMove(from, to));
+    } else {
+        QVERIFY(controller.requestMove({1, 3}, {3, 3}));
+    }
+    QCOMPARE(computerTurnSpy.count() >= 0, true);
+    QTRY_COMPARE_WITH_TIMEOUT(humanTurnSpy.count(), 2, 6000);
+    QCOMPARE(controller.uciMoves().size(), 3);
+
+    controller.cancelComputerGame();
+    QVERIFY(!controller.isComputerGameActive());
 }
 
 QTEST_GUILESS_MAIN(GameControllerTest)

@@ -161,15 +161,7 @@ constexpr Bitboard OddSquaresMask = ~EvenSquaresMask;
 constexpr Bitboard QueensideMask = FileA | FileB | FileC | FileD;
 constexpr Bitboard KingsideMask = FileE | FileF | FileG | FileH;
 
-[[nodiscard]] inline Bitboard bswap64(Bitboard x) {
-#ifdef _MSC_VER
-    return _byteswap_uint64(x);
-#else
-    return __builtin_bswap64(x);
-#endif
-}
-
-// Precomputed attack and line tables (defined in fastboard.cpp).
+// Precomputed attack, ray, and Magic Bitboard tables (defined in fastboard.cpp).
 struct AttackTables {
     std::array<Bitboard, 64> knight{};
     std::array<Bitboard, 64> king{};
@@ -177,36 +169,38 @@ struct AttackTables {
     std::array<Bitboard, 64> fileLine{};
     std::array<Bitboard, 64> diagLine{};
     std::array<Bitboard, 64> antiDiagLine{};
-    std::array<std::array<uint8_t, 64>, 8> rankAttacksByte{};
+    std::array<std::array<Bitboard, 64>, 64> betweenBB{};
+    std::array<std::array<Bitboard, 64>, 64> lineBB{};
 };
 
-const AttackTables &attackTables();
+struct MagicEntry {
+    const Bitboard *attacks = nullptr;
+    Bitboard mask = 0;
+    Bitboard magic = 0;
+    uint32_t shift = 0;
+};
 
-[[nodiscard]] inline Bitboard lineAttack(Bitboard occ, Bitboard sqBit,
-                                         Bitboard mask) {
-    Bitboard forward = occ & mask;
-    Bitboard reverse = bswap64(forward);
-    forward -= 2 * sqBit;
-    reverse -= 2 * bswap64(sqBit);
-    forward ^= bswap64(reverse);
-    return forward & mask;
+struct MagicTables {
+    std::array<MagicEntry, 64> bishop{};
+    std::array<MagicEntry, 64> rook{};
+    std::array<Bitboard, 107648> table{};
+};
+
+extern const AttackTables g_attackTables;
+extern const MagicTables g_magicTables;
+
+[[nodiscard]] inline const AttackTables &attackTables() {
+    return g_attackTables;
 }
 
 [[nodiscard]] inline Bitboard bishopAttacks(int sq, Bitboard occ) {
-    const auto &t = attackTables();
-    const Bitboard sqBit = squareBB(sq);
-    return lineAttack(occ, sqBit, t.diagLine[sq]) |
-           lineAttack(occ, sqBit, t.antiDiagLine[sq]);
+    const MagicEntry &m = g_magicTables.bishop[sq];
+    return m.attacks[((occ & m.mask) * m.magic) >> m.shift];
 }
 
 [[nodiscard]] inline Bitboard rookAttacks(int sq, Bitboard occ) {
-    const auto &t = attackTables();
-    const Bitboard sqBit = squareBB(sq);
-    const int rankShift = sq & 56;
-    const int occ6 = static_cast<int>((occ >> (rankShift + 1)) & 63);
-    const Bitboard rankAtt =
-        static_cast<Bitboard>(t.rankAttacksByte[sq & 7][occ6]) << rankShift;
-    return lineAttack(occ, sqBit, t.fileLine[sq]) | rankAtt;
+    const MagicEntry &m = g_magicTables.rook[sq];
+    return m.attacks[((occ & m.mask) * m.magic) >> m.shift];
 }
 
 [[nodiscard]] inline Bitboard queenAttacks(int sq, Bitboard occ) {
@@ -219,6 +213,12 @@ const AttackTables &attackTables();
     }
     return ((pawns & ~FileA) << 7) | ((pawns & ~FileH) << 9);
 }
+
+// Per-node checker and pinned-piece masks for O(1) legality checks.
+struct CheckState {
+    Bitboard checkers = 0;
+    Bitboard pinned = 0;
+};
 
 struct FastUndo {
     uint8_t movedPiece = 0;
@@ -265,14 +265,32 @@ struct FastBoard {
 
     void recomputeHashes();
 
-    [[nodiscard]] bool isSquareAttacked(int sq, FastColor by) const;
+    // Repetition key matching Rules::repetitionKey() (drops EP file unless a
+    // legal en passant capture is actually available).
+    [[nodiscard]] quint64 repetitionHash() const;
+
+    [[nodiscard]] bool isSquareAttackedOcc(int sq, FastColor by,
+                                           Bitboard occ) const;
+    [[nodiscard]] bool isSquareAttacked(int sq, FastColor by) const {
+        return isSquareAttackedOcc(sq, by, occupancy());
+    }
     [[nodiscard]] bool isInCheck(FastColor color) const {
         return kingSq[color] < 64 &&
                isSquareAttacked(kingSq[color], oppositeColor(color));
     }
 
+    [[nodiscard]] CheckState computeCheckState() const;
+    [[nodiscard]] bool isPseudoLegalMove(FastMove move) const;
+    [[nodiscard]] bool isLegalMove(FastMove move, const CheckState &cs) const;
+    [[nodiscard]] bool givesCheck(FastMove move) const;
+
     int generatePseudoLegalMoves(FastMove *moves) const;
     int generateTacticalMoves(FastMove *moves) const;
+    int generateQuietMoves(FastMove *moves) const;
+
+    // Applies a known-legal move without checking king safety.
+    void makeMoveUnchecked(FastMove move, FastUndo &undo,
+                           bool updatePawnHash = true);
 
     bool makeMove(FastMove move, FastUndo &undo);
     void unmakeMove(FastMove move, const FastUndo &undo);

@@ -3,9 +3,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -13,6 +16,12 @@
 #include <optional>
 #include <thread>
 #include <vector>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define CHESSGUI_PREFETCH(addr) __builtin_prefetch(addr)
+#else
+#define CHESSGUI_PREFETCH(addr) ((void)0)
+#endif
 
 using namespace HeuristicSearch;
 
@@ -25,21 +34,32 @@ constexpr int MateThreshold = MateScore - 256;
 constexpr int MaxEvalScore = MateScore - 512;
 constexpr int MaxSearchPly = 64;
 constexpr int DeltaPruningMargin = 200;
-constexpr int FutilityMargin = 200;
-constexpr int NullMoveReduction = 2;
+constexpr int MaxHistory = 16384;
+constexpr int MaxGameRepHistory = 128;
+constexpr int MaxTotalRepKeys = MaxGameRepHistory + MaxSearchPly + 4;
+constexpr int MaxCheckExtensions = 8;
 
+constexpr int TtEmpty = 0;
 constexpr int TtExact = 1;
 constexpr int TtLower = 2;
 constexpr int TtUpper = 3;
+constexpr int TtEvalOnlyDepth = -65;
+constexpr int16_t TtNoEval = std::numeric_limits<int16_t>::min();
+
+constexpr std::array<int, 7> OrderingPieceValues = {0, 100, 320, 330, 500, 900, 0};
+
+constexpr int orderingPieceValue(FastPiece pt) {
+    return OrderingPieceValues[static_cast<std::size_t>(pt)];
+}
 
 int valueToTable(int value, int ply) {
     if (value >= MateThreshold) {
-        return value + ply;
+        return std::min(32000, value + ply);
     }
     if (value <= -MateThreshold) {
-        return value - ply;
+        return std::max(-32000, value - ply);
     }
-    return value;
+    return std::clamp(value, -32000, 32000);
 }
 
 int valueFromTable(int value, int ply) {
@@ -52,10 +72,73 @@ int valueFromTable(int value, int ply) {
     return value;
 }
 
+// ---------------------------------------------------------------------------
+// 4-way bucketed lockless transposition table (64-byte cache-line buckets).
+// ---------------------------------------------------------------------------
+
 struct TtEntry {
     std::atomic<quint64> keyWord{0};
     std::atomic<quint64> data{0};
 };
+
+struct alignas(64) TtBucket {
+    std::array<TtEntry, 4> entries{};
+};
+
+static_assert(sizeof(TtBucket) == 64, "TtBucket must fit in a 64-byte cache line");
+
+quint64 packEntry(int score, int staticEval, int depth, int flag, bool ttPv,
+                  uint8_t generation, FastMove move) {
+    const quint64 scoreBits =
+        static_cast<quint64>(static_cast<uint16_t>(static_cast<int16_t>(
+            std::clamp(score, -32000, 32000))));
+    const int16_t packedEval =
+        (staticEval == TtNoEval)
+            ? TtNoEval
+            : static_cast<int16_t>(std::clamp(staticEval, -32000, 32000));
+    const quint64 evalBits =
+        static_cast<quint64>(static_cast<uint16_t>(packedEval));
+    const quint64 moveBits = static_cast<quint64>(move);
+    const quint64 depthBits =
+        static_cast<quint64>(std::clamp(depth + 65, 0, 255));
+    const quint64 flagBits = static_cast<quint64>(flag & 0x3);
+    const quint64 pvBit = ttPv ? 1ULL : 0ULL;
+    const quint64 genBits = static_cast<quint64>(generation & 0x1F);
+    return scoreBits | (evalBits << 16) | (moveBits << 32) |
+           (depthBits << 48) | (flagBits << 56) | (pvBit << 58) |
+           (genBits << 59);
+}
+
+inline int unpackScore(quint64 data) {
+    return static_cast<int>(static_cast<int16_t>(data & 0xFFFFu));
+}
+
+inline int unpackStaticEval(quint64 data) {
+    return static_cast<int>(static_cast<int16_t>((data >> 16) & 0xFFFFu));
+}
+
+inline FastMove unpackMove(quint64 data) {
+    return static_cast<FastMove>((data >> 32) & 0xFFFFu);
+}
+
+inline int unpackDepth(quint64 data) {
+    return static_cast<int>((data >> 48) & 0xFFu) - 65;
+}
+
+inline int unpackFlag(quint64 data) {
+    return static_cast<int>((data >> 56) & 0x3u);
+}
+
+inline bool unpackTtPv(quint64 data) {
+    return ((data >> 58) & 0x1u) != 0;
+}
+
+inline uint8_t unpackGeneration(quint64 data) {
+    return static_cast<uint8_t>((data >> 59) & 0x1Fu);
+}
+
+std::atomic<int> g_ttMegabytes{32};
+std::atomic<uint64_t> g_cacheClearEpoch{1};
 
 class TranspositionTable {
 public:
@@ -64,109 +147,182 @@ public:
         return table;
     }
 
-    [[nodiscard]] TtEntry *data() const {
-        return table_.get();
+    [[nodiscard]] TtBucket *buckets() const {
+        return buckets_.get();
     }
 
-    [[nodiscard]] quint64 mask() const {
-        return mask_;
+    [[nodiscard]] quint64 bucketMask() const {
+        return bucketMask_;
     }
 
-    void ensureSize(int bits) {
+    [[nodiscard]] uint8_t generation() const {
+        return generation_.load(std::memory_order_relaxed);
+    }
+
+    void newSearch() {
+        generation_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void ensureForDepth(int depth) {
+        const std::size_t desiredBuckets = desiredBucketCount(depth);
         std::lock_guard<std::mutex> lock(mutex_);
-        if (table_ != nullptr && bits_ >= bits) {
+        if (buckets_ != nullptr && bucketCount_ >= desiredBuckets) {
             return;
         }
-        std::unique_ptr<TtEntry[]> table =
-            std::make_unique<TtEntry[]>(std::size_t{1} << bits);
-        if (table_ != nullptr) {
-            retired_.push_back(std::move(table_));
+        auto newBuckets = std::make_unique<TtBucket[]>(desiredBuckets);
+        if (buckets_ != nullptr) {
+            retired_.push_back(std::move(buckets_));
         }
-        table_ = std::move(table);
-        bits_ = bits;
-        mask_ = (quint64{1} << bits) - 1;
+        buckets_ = std::move(newBuckets);
+        bucketCount_ = desiredBuckets;
+        bucketMask_ = static_cast<quint64>(desiredBuckets - 1);
     }
 
     void clear() {
         std::lock_guard<std::mutex> lock(mutex_);
-        table_.reset();
-        bits_ = 0;
-        mask_ = 0;
+        if (buckets_ != nullptr && bucketCount_ > 0) {
+            std::memset(static_cast<void *>(buckets_.get()), 0,
+                        bucketCount_ * sizeof(TtBucket));
+        }
+        generation_.store(0, std::memory_order_relaxed);
+    }
+
+    void resizeMegabytes(int megabytes) {
+        const int clamped = std::clamp(megabytes, 4, 256);
+        g_ttMegabytes.store(clamped, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (buckets_ != nullptr) {
+            retired_.push_back(std::move(buckets_));
+            bucketCount_ = 0;
+            bucketMask_ = 0;
+        }
     }
 
 private:
     TranspositionTable() = default;
 
+    static std::size_t desiredBucketCount(int depth) {
+        if (depth <= 5) {
+            // 2 MB = 32,768 buckets (fast to zero during unit tests).
+            return std::size_t{1} << 15;
+        }
+        int mb = g_ttMegabytes.load(std::memory_order_relaxed);
+        if (const char *envMb = std::getenv("CHESSGUI_TT_MB")) {
+            const int parsed = std::atoi(envMb);
+            if (parsed >= 4 && parsed <= 256) {
+                mb = parsed;
+            }
+        }
+        const std::size_t bytes =
+            static_cast<std::size_t>(std::clamp(mb, 4, 256)) * 1024 * 1024;
+        const std::size_t rawBuckets =
+            std::max<std::size_t>(std::size_t{1} << 15, bytes / sizeof(TtBucket));
+        return std::bit_floor(rawBuckets);
+    }
+
     std::mutex mutex_;
-    std::unique_ptr<TtEntry[]> table_;
-    std::vector<std::unique_ptr<TtEntry[]>> retired_;
-    quint64 mask_ = 0;
-    int bits_ = 0;
+    std::unique_ptr<TtBucket[]> buckets_;
+    std::vector<std::unique_ptr<TtBucket[]>> retired_;
+    std::size_t bucketCount_ = 0;
+    quint64 bucketMask_ = 0;
+    std::atomic<uint8_t> generation_{0};
 };
 
-struct EvalCacheEntry {
-    std::atomic<quint64> word{0};
-};
+// ---------------------------------------------------------------------------
+// Precomputed logarithmic LMR table.
+// ---------------------------------------------------------------------------
 
-class EvalCache {
-public:
-    static EvalCache &instance() {
-        static EvalCache cache;
-        return cache;
-    }
-
-    bool lookup(quint64 key, int *value) const {
-        const quint64 word =
-            entries_[key & Mask].word.load(std::memory_order_relaxed);
-        const quint64 tag = (key >> 32) | 1ULL;
-        if ((word >> 32) != tag) {
-            return false;
-        }
-        *value = static_cast<qint32>(static_cast<quint32>(word));
-        return true;
-    }
-
-    void store(quint64 key, int value) {
-        const quint64 tag = (key >> 32) | 1ULL;
-        const quint64 word =
-            (tag << 32) | static_cast<quint32>(static_cast<qint32>(value));
-        entries_[key & Mask].word.store(word, std::memory_order_relaxed);
-    }
-
-    void clear() {
-        for (EvalCacheEntry &entry : entries_) {
-            entry.word.store(0, std::memory_order_relaxed);
+std::array<std::array<int, 64>, 64> buildLmrTable() {
+    std::array<std::array<int, 64>, 64> table{};
+    for (int d = 1; d < 64; ++d) {
+        for (int m = 1; m < 64; ++m) {
+            table[d][m] = static_cast<int>(
+                0.75 + std::log(static_cast<double>(d)) *
+                           std::log(static_cast<double>(m)) / 2.25);
         }
     }
+    return table;
+}
 
-private:
-    static constexpr quint64 Bits = 16;
-    static constexpr quint64 Mask = (quint64{1} << Bits) - 1;
-    std::array<EvalCacheEntry, static_cast<std::size_t>(quint64{1} << Bits)>
-        entries_{};
+const std::array<std::array<int, 64>, 64> LmrTable = buildLmrTable();
+
+// ---------------------------------------------------------------------------
+// Persistent per-worker search memory (NNUE stack, Finny table, histories).
+// ---------------------------------------------------------------------------
+
+struct NnuePlyStack {
+    std::array<Nnue::Accumulator, MaxSearchPly + 4> acc{};
+    std::array<Nnue::DirtyUpdate, MaxSearchPly + 4> dirty{};
 };
+
+struct WorkerMemory {
+    NnuePlyStack nnueStack;
+    Nnue::FinnyTable finnyTable;
+    int mainHistory[2][64][64]{};
+    int captureHistory[16][64][7]{};
+    FastMove counterMoves[16][64]{};
+    int16_t contHist[2][7][64][7][64]{};
+    uint64_t seenEpoch = 0;
+
+    void prepareForSearch(int targetDepth, uint64_t epoch) {
+        if (seenEpoch != epoch) {
+            std::memset(contHist, 0, sizeof(contHist));
+            seenEpoch = epoch;
+        } else if (targetDepth >= 5) {
+            std::memset(contHist, 0, sizeof(contHist));
+        }
+        std::memset(mainHistory, 0, sizeof(mainHistory));
+        std::memset(captureHistory, 0, sizeof(captureHistory));
+        std::memset(counterMoves, 0, sizeof(counterMoves));
+    }
+};
+
+WorkerMemory &threadWorkerMemory() {
+    thread_local std::unique_ptr<WorkerMemory> mem = std::make_unique<WorkerMemory>();
+    return *mem;
+}
 
 struct SearchControl {
     const HeuristicEval::SearchLimits *limits = nullptr;
     std::atomic<bool> *limitReached = nullptr;
     std::chrono::steady_clock::time_point deadline{};
     bool hasDeadline = false;
-    int nodesAlreadySearched = 0;
+    std::atomic<int> sharedNodes{0};
 };
 
 struct SearchState {
-    FastMove killers[MaxSearchPly][2]{};
-    int history[2][64][64] = {};
-    TtEntry *table = nullptr;
+    WorkerMemory *mem = nullptr;
+    FastMove killers[MaxSearchPly + 2][2]{};
+    int staticEvals[MaxSearchPly + 2]{};
+    uint8_t prevMovedByte[MaxSearchPly + 2]{};
+    int8_t prevToSq[MaxSearchPly + 2]{};
+    TtBucket *table = nullptr;
     quint64 tableMask = 0;
+    uint8_t ttGen = 0;
     const SearchControl *control = nullptr;
     const Nnue::Network *nnue = nullptr;
-    std::unique_ptr<std::array<Nnue::Accumulator, MaxSearchPly + 2>> nnueStack;
     int nodes = 0;
+    int uncreditedNodes = 0;
+    int rootDepth = 0;
     bool stopped = false;
     bool nullMove = false;
-    int lastNullPly = -1;
-    quint64 pathKeys[MaxSearchPly + 1]{};
+    int nmpMinPly = 0;
+    int rootKeyIndex = 0;
+    int lastNullKeyIndex = -1;
+    quint64 repKeys[MaxTotalRepKeys]{};
+
+    void clearPerSearch() {
+        std::memset(killers, 0, sizeof(killers));
+        std::memset(staticEvals, 0, sizeof(staticEvals));
+        std::memset(prevMovedByte, 0, sizeof(prevMovedByte));
+        std::memset(prevToSq, -1, sizeof(prevToSq));
+        nodes = 0;
+        uncreditedNodes = 0;
+        stopped = false;
+        nullMove = false;
+        nmpMinPly = 0;
+        lastNullKeyIndex = -1;
+    }
 };
 
 constexpr int LimitsPollInterval = 1024;
@@ -176,8 +332,9 @@ bool limitsReached(SearchState &state) {
         return true;
     }
     ++state.nodes;
+    ++state.uncreditedNodes;
 
-    const SearchControl *control = state.control;
+    SearchControl *control = const_cast<SearchControl *>(state.control);
     if (control == nullptr) {
         return false;
     }
@@ -188,18 +345,36 @@ bool limitsReached(SearchState &state) {
     }
 
     const HeuristicEval::SearchLimits *limits = control->limits;
-    const bool nodeBudgetSpent =
-        limits != nullptr && limits->maxNodes > 0 &&
-        control->nodesAlreadySearched + state.nodes >= limits->maxNodes;
     const bool pollNow =
         state.nodes == 1 || (state.nodes % LimitsPollInterval) == 0;
+
+    if (limits != nullptr && limits->maxNodes > 0) {
+        if (state.uncreditedNodes >= 256 || state.nodes == 1) {
+            const int total =
+                control->sharedNodes.fetch_add(state.uncreditedNodes,
+                                               std::memory_order_relaxed) +
+                state.uncreditedNodes;
+            state.uncreditedNodes = 0;
+            if (total >= limits->maxNodes) {
+                state.stopped = true;
+                if (control->limitReached != nullptr) {
+                    control->limitReached->store(true, std::memory_order_relaxed);
+                }
+                return true;
+            }
+        }
+    }
+
+    if (!pollNow) {
+        return false;
+    }
+
     const bool timedOut =
-        pollNow && control->hasDeadline &&
+        control->hasDeadline &&
         std::chrono::steady_clock::now() >= control->deadline;
     const bool cancelled =
-        pollNow && limits != nullptr && limits->shouldStop &&
-        limits->shouldStop();
-    if (!nodeBudgetSpent && !timedOut && !cancelled) {
+        limits != nullptr && limits->shouldStop && limits->shouldStop();
+    if (!timedOut && !cancelled) {
         return false;
     }
 
@@ -210,271 +385,646 @@ bool limitsReached(SearchState &state) {
     return true;
 }
 
-constexpr quint64 packMove(FastMove move) {
-    return move == NoFastMove ? 0ULL : (1ULL + static_cast<quint64>(move));
-}
-
-constexpr FastMove unpackMove(quint64 packed) {
-    return packed == 0ULL ? NoFastMove : static_cast<FastMove>(packed - 1ULL);
-}
-
-quint64 packEntry(int score, int depth, int flag, FastMove move) {
-    const quint64 scoreBits = static_cast<quint64>(static_cast<quint32>(score));
-    const quint64 depthBits = static_cast<quint64>(depth & 0xFF);
-    const quint64 flagBits = static_cast<quint64>(flag & 0x3);
-    const quint64 moveBits = packMove(move);
-    return scoreBits | (depthBits << 32) | (flagBits << 40) |
-           (moveBits << 42);
-}
-
 bool probeTable(const SearchState &state, quint64 key, int ply, int depth,
-                int alpha, int beta, FastMove &bestMove, bool &hasBestMove,
-                int &value) {
+                int alpha, int beta, int halfmoveClock, FastMove &bestMove,
+                bool &hasBestMove, int &value, int &staticEval, bool &ttPv,
+                int &hitFlag, int &hitValue) {
+    staticEval = TtNoEval;
+    ttPv = false;
+    hitFlag = TtEmpty;
+    hitValue = 0;
     if (state.table == nullptr) {
         return false;
     }
-    const TtEntry &entry = state.table[key & state.tableMask];
-    const quint64 data = entry.data.load(std::memory_order_relaxed);
-    const quint64 keyWord = entry.keyWord.load(std::memory_order_relaxed);
-    if ((keyWord ^ data) != key) {
-        return false;
-    }
 
-    const int score = static_cast<int>(static_cast<qint32>(data & 0xFFFFFFFF));
-    const int storedDepth = static_cast<int>((data >> 32) & 0xFF);
-    const int flag = static_cast<int>((data >> 40) & 0x3);
-    const FastMove storedMove = unpackMove(data >> 42);
-    if (storedMove != NoFastMove) {
-        bestMove = storedMove;
-        hasBestMove = true;
-    }
+    const TtBucket &bucket = state.table[key & state.tableMask];
+    for (int i = 0; i < 4; ++i) {
+        const quint64 data = bucket.entries[i].data.load(std::memory_order_relaxed);
+        const quint64 keyWord = bucket.entries[i].keyWord.load(std::memory_order_relaxed);
+        const int flag = unpackFlag(data);
+        if (flag == TtEmpty || (keyWord ^ data) != key) {
+            continue;
+        }
 
-    if (storedDepth < depth) {
+        const FastMove storedMove = unpackMove(data);
+        if (storedMove != NoFastMove) {
+            bestMove = storedMove;
+            hasBestMove = true;
+        }
+        staticEval = unpackStaticEval(data);
+        ttPv = unpackTtPv(data);
+        const int storedDepth = unpackDepth(data);
+        if (storedDepth <= TtEvalOnlyDepth) {
+            return false;
+        }
+
+        const int tableValue = valueFromTable(unpackScore(data), ply);
+        hitFlag = flag;
+        hitValue = tableValue;
+
+        if (storedDepth < depth || halfmoveClock >= 90) {
+            return false;
+        }
+        if (flag == TtExact) {
+            value = tableValue;
+            return true;
+        }
+        if (flag == TtLower && tableValue >= beta) {
+            value = tableValue;
+            return true;
+        }
+        if (flag == TtUpper && tableValue <= alpha) {
+            value = tableValue;
+            return true;
+        }
         return false;
-    }
-    const int tableValue = valueFromTable(score, ply);
-    if (flag == TtExact) {
-        value = tableValue;
-        return true;
-    }
-    if (flag == TtLower && tableValue >= beta) {
-        value = tableValue;
-        return true;
-    }
-    if (flag == TtUpper && tableValue <= alpha) {
-        value = tableValue;
-        return true;
     }
     return false;
 }
 
-void storeTable(SearchState &state, quint64 key, int depth, int score, int flag,
-                FastMove move) {
+void storeTable(SearchState &state, quint64 key, int depth, int score,
+                int staticEval, int flag, bool ttPv, FastMove move) {
     if (state.table == nullptr) {
         return;
     }
-    TtEntry &entry = state.table[key & state.tableMask];
+    TtBucket &bucket = state.table[key & state.tableMask];
+    const quint64 expectedBucket = key & state.tableMask;
 
-    FastMove moveToStore = move;
-    const quint64 storedData = entry.data.load(std::memory_order_relaxed);
-    const quint64 storedKeyWord = entry.keyWord.load(std::memory_order_relaxed);
-    if ((storedKeyWord ^ storedData) == key) {
-        const int storedDepth = static_cast<int>((storedData >> 32) & 0xFF);
-        if (storedDepth > depth) {
+    int replaceIdx = 0;
+    int minPriority = std::numeric_limits<int>::max();
+
+    for (int i = 0; i < 4; ++i) {
+        const quint64 storedData =
+            bucket.entries[i].data.load(std::memory_order_relaxed);
+        const quint64 storedKeyWord =
+            bucket.entries[i].keyWord.load(std::memory_order_relaxed);
+        const int slotFlag = unpackFlag(storedData);
+        const quint64 recoveredKey = storedKeyWord ^ storedData;
+        const bool isTorn =
+            slotFlag != TtEmpty && ((recoveredKey & state.tableMask) != expectedBucket);
+
+        if (slotFlag == TtEmpty || isTorn) {
+            replaceIdx = i;
+            break;
+        }
+
+        if (recoveredKey == key) {
+            FastMove moveToStore =
+                move != NoFastMove ? move : unpackMove(storedData);
+            const int existingEval = unpackStaticEval(storedData);
+            const int evalToStore =
+                staticEval != TtNoEval ? staticEval : existingEval;
+            const bool pvToStore = ttPv || unpackTtPv(storedData);
+            const int storedDepth = unpackDepth(storedData);
+            const uint8_t storedGen = unpackGeneration(storedData);
+
+            const bool shouldOverwriteScore =
+                (depth > TtEvalOnlyDepth || storedDepth <= TtEvalOnlyDepth) &&
+                (flag == TtExact || storedGen != state.ttGen ||
+                 depth >= storedDepth - 1);
+            const int finalScore =
+                shouldOverwriteScore ? score : unpackScore(storedData);
+            const int finalDepth =
+                shouldOverwriteScore ? depth : storedDepth;
+            const int finalFlag =
+                shouldOverwriteScore ? flag : slotFlag;
+
+            const quint64 newData =
+                packEntry(finalScore, evalToStore, finalDepth, finalFlag,
+                          pvToStore, state.ttGen, moveToStore);
+            bucket.entries[i].data.store(newData, std::memory_order_relaxed);
+            bucket.entries[i].keyWord.store(key ^ newData, std::memory_order_relaxed);
             return;
         }
-        if (moveToStore == NoFastMove) {
-            const FastMove existingMove = unpackMove(storedData >> 42);
-            if (existingMove != NoFastMove) {
-                moveToStore = existingMove;
-            }
+
+        const int age = (static_cast<int>(state.ttGen) -
+                         static_cast<int>(unpackGeneration(storedData))) &
+                        31;
+        const int priority = unpackDepth(storedData) - 4 * age;
+        if (priority < minPriority) {
+            minPriority = priority;
+            replaceIdx = i;
         }
     }
 
-    const quint64 data = packEntry(score, depth, flag, moveToStore);
-    entry.data.store(data, std::memory_order_relaxed);
-    entry.keyWord.store(key ^ data, std::memory_order_relaxed);
+    const quint64 newData =
+        packEntry(score, staticEval, depth, flag, ttPv, state.ttGen, move);
+    bucket.entries[replaceIdx].data.store(newData, std::memory_order_relaxed);
+    bucket.entries[replaceIdx].keyWord.store(key ^ newData, std::memory_order_relaxed);
 }
 
-int pieceTypeValue(FastPiece pt) {
-    switch (pt) {
-    case Pawn:   return HeuristicEval::pieceValue(Rules::PieceType::Pawn);
-    case Knight: return HeuristicEval::pieceValue(Rules::PieceType::Knight);
-    case Bishop: return HeuristicEval::pieceValue(Rules::PieceType::Bishop);
-    case Rook:   return HeuristicEval::pieceValue(Rules::PieceType::Rook);
-    case Queen:  return HeuristicEval::pieceValue(Rules::PieceType::Queen);
-    default:     return 0;
+// ---------------------------------------------------------------------------
+// Lazy NNUE accumulator management.
+// ---------------------------------------------------------------------------
+
+void ensureAccumulatorReady(const FastBoard &pos, SearchState &state, int ply) {
+    if (state.nnue == nullptr || state.mem == nullptr || ply > MaxSearchPly) {
+        return;
     }
-}
-
-struct MoveOrdering {
-    int score = 0;
-    bool tactical = false;
-    bool losingCapture = false;
-    int gain = 0;
-};
-
-MoveOrdering computeMoveOrdering(const FastBoard &pos, FastMove move,
-                                 const SearchState &state, int ply,
-                                 FastMove tableMove, bool hasTableMove) {
-    MoveOrdering ordering;
-    const int from = moveFrom(move);
-    const int to = moveTo(move);
-    const uint8_t fromByte = pos.board[from];
-    const uint8_t toByte = pos.board[to];
-    const FastPiece fromPt = pieceByteType(fromByte);
-    const FastPiece toPt = pieceByteType(toByte);
-    const FastPiece promoPt = movePromo(move);
-
-    const bool enPassant = toByte == 0 && fromPt == Pawn &&
-                           (from & 7) != (to & 7);
-    const bool isCapture = toByte != 0 || enPassant;
-    const bool isPromotion = promoPt != NoPiece;
-
-    ordering.tactical = isPromotion || isCapture;
-    if (toByte != 0) {
-        ordering.gain += pieceTypeValue(toPt);
-    } else if (enPassant) {
-        ordering.gain += HeuristicEval::params().pawnValue;
-    }
-    if (isPromotion) {
-        ordering.gain += pieceTypeValue(promoPt);
-    }
-
-    if (hasTableMove && move == tableMove) {
-        ordering.score = 2'000'000;
-        if (isCapture && ordering.gain > 0) {
-            const int targetValue = toByte != 0 ? pieceTypeValue(toPt)
-                                                : HeuristicEval::params().pawnValue;
-            const int fromValue = fromByte != 0 ? pieceTypeValue(fromPt) : 0;
-            if (targetValue < fromValue && seeValueFast(pos, move) < 0) {
-                ordering.losingCapture = true;
-            }
+    NnuePlyStack &stack = state.mem->nnueStack;
+    for (int persp = 0; persp < 2; ++persp) {
+        if (stack.acc[ply].valid[persp]) {
+            continue;
         }
-    } else if (isCapture) {
-        const int targetValue = toByte != 0 ? pieceTypeValue(toPt)
-                                            : HeuristicEval::params().pawnValue;
-        const int fromValue = fromByte != 0 ? pieceTypeValue(fromPt) : 0;
-        const int promoBonus = isPromotion ? pieceTypeValue(promoPt) : 0;
-
-        if (targetValue >= fromValue) {
-            ordering.score =
-                1'000'000 + 10 * targetValue - fromValue + promoBonus;
-        } else {
-            const int see = seeValueFast(pos, move);
-            if (see >= 0) {
-                ordering.score =
-                    1'000'000 + 10 * targetValue - fromValue + promoBonus;
-            } else {
-                ordering.score = -100'000 + see;
-                ordering.losingCapture = true;
+        int p = ply;
+        while (p > 0) {
+            if (stack.dirty[p].kingMoved[persp]) {
+                state.nnue->refreshPerspectiveWithCache(
+                    pos, persp, stack.acc[ply], state.mem->finnyTable);
+                break;
             }
+            if (stack.acc[p - 1].valid[persp]) {
+                const int kingSq = pos.kingSq[persp];
+                for (int k = p; k <= ply; ++k) {
+                    const Nnue::DirtyUpdate &u = stack.dirty[k];
+                    if (u.removedCount == 0 && u.addedCount == 0) {
+                        std::memcpy(stack.acc[k].values[persp].data(),
+                                    stack.acc[k - 1].values[persp].data(),
+                                    sizeof(std::int16_t) * Nnue::L1);
+                        stack.acc[k].psqt[persp] = stack.acc[k - 1].psqt[persp];
+                        stack.acc[k].valid[persp] = true;
+                    } else {
+                        state.nnue->updatePerspective(
+                            kingSq, persp, stack.acc[k - 1], u, stack.acc[k]);
+                    }
+                }
+                break;
+            }
+            --p;
         }
-    } else if (isPromotion) {
-        ordering.score = 900'000 + pieceTypeValue(promoPt);
-    } else if (ply < MaxSearchPly && move == state.killers[ply][0]) {
-        ordering.score = 800'000;
-    } else if (ply < MaxSearchPly && move == state.killers[ply][1]) {
-        ordering.score = 799'000;
-    } else {
-        ordering.score = state.history[pos.sideToMove][from][to];
+        if (p == 0 && !stack.acc[ply].valid[persp]) {
+            state.nnue->refreshPerspectiveWithCache(
+                pos, persp, stack.acc[ply], state.mem->finnyTable);
+        }
     }
-    return ordering;
 }
 
-int leafScore(const FastBoard &pos, bool inCheck, const SearchState &state,
-              int ply) {
+int leafScore(const FastBoard &pos, bool inCheck, SearchState &state, int ply) {
     const FastColor side = static_cast<FastColor>(pos.sideToMove);
-    const quint64 key = pos.hash;
     int white = 0;
-    if (!EvalCache::instance().lookup(key, &white)) {
-        if (state.nnue != nullptr && state.nnueStack != nullptr &&
-            ply <= MaxSearchPly && (*state.nnueStack)[ply].valid[0] &&
-            (*state.nnueStack)[ply].valid[1]) {
+    if (state.nnue != nullptr && state.mem != nullptr && ply <= MaxSearchPly) {
+        ensureAccumulatorReady(pos, state, ply);
+        if (state.mem->nnueStack.acc[ply].valid[0] &&
+            state.mem->nnueStack.acc[ply].valid[1]) {
             white = state.nnue->evaluateFromAccumulator(
-                pos, (*state.nnueStack)[ply]);
+                pos, state.mem->nnueStack.acc[ply]);
         } else {
             white = evaluateBoard(pos, inCheck, nullptr);
         }
-        EvalCache::instance().store(key, white);
+    } else {
+        white = evaluateBoard(pos, inCheck, nullptr);
     }
     return std::clamp(signFor(side) * white, -MaxEvalScore, MaxEvalScore);
 }
 
-inline void pushNnueMove(const FastBoard &posAfterMove, FastMove move,
-                         const FastUndo &undo, FastColor movingColor,
-                         int parentPly, SearchState &state) {
-    if (state.nnue != nullptr && state.nnueStack != nullptr &&
+inline void pushLazyNnueMove(FastMove move, const FastUndo &undo,
+                             FastColor movingColor, int parentPly,
+                             SearchState &state) {
+    if (state.nnue != nullptr && state.mem != nullptr &&
         parentPly + 1 <= MaxSearchPly) {
-        const Nnue::DirtyUpdate update =
+        state.mem->nnueStack.acc[parentPly + 1].valid = {false, false};
+        state.mem->nnueStack.dirty[parentPly + 1] =
             Nnue::buildDirtyUpdate(move, undo, movingColor);
-        state.nnue->updateAccumulator(
-            posAfterMove, (*state.nnueStack)[parentPly], update,
-            (*state.nnueStack)[parentPly + 1]);
     }
 }
 
-inline void pushNnueNullMove(int parentPly, SearchState &state) {
-    if (state.nnue != nullptr && state.nnueStack != nullptr &&
+inline void pushLazyNnueNullMove(int parentPly, SearchState &state) {
+    if (state.nnue != nullptr && state.mem != nullptr &&
         parentPly + 1 <= MaxSearchPly) {
-        (*state.nnueStack)[parentPly + 1] = (*state.nnueStack)[parentPly];
+        state.mem->nnueStack.acc[parentPly + 1].valid = {false, false};
+        state.mem->nnueStack.dirty[parentPly + 1] = Nnue::DirtyUpdate{};
     }
 }
 
 bool isPathDraw(const FastBoard &pos, SearchState &state, int ply, bool inCheck) {
-    const quint64 key = pos.hash;
-    state.pathKeys[ply] = key;
+    const int curIdx = state.rootKeyIndex + ply;
+    const quint64 repKey = pos.repetitionHash();
+    state.repKeys[curIdx] = repKey;
 
     if (pos.halfmoveClock >= 100 && (!inCheck || pos.hasAnyLegalMove())) {
         return true;
     }
 
-    for (int previous = ply - 2; previous > state.lastNullPly; previous -= 2) {
-        if (state.pathKeys[previous] == key) {
-            return true;
+    const int minIdx = std::max(state.lastNullKeyIndex + 1,
+                                curIdx - pos.halfmoveClock);
+    int preRootHits = 0;
+    for (int idx = curIdx - 2; idx >= minIdx; idx -= 2) {
+        if (state.repKeys[idx] == repKey) {
+            if (idx >= state.rootKeyIndex) {
+                return true;
+            }
+            if (++preRootHits >= 2) {
+                return true;
+            }
         }
     }
     return false;
 }
 
-void selectNextMove(FastMove *moves, int *scores, int index, int count,
-                    bool *tactical = nullptr, bool *losing = nullptr,
-                    int *gain = nullptr) {
-    int best = index;
-    for (int j = index + 1; j < count; ++j) {
-        if (scores[j] > scores[best]) {
-            best = j;
+// ---------------------------------------------------------------------------
+// History heuristics & compact staged MovePicker.
+// ---------------------------------------------------------------------------
+
+inline void updateGravity(int &entry, int bonus) {
+    const int clamped = std::clamp(bonus, -MaxHistory, MaxHistory);
+    entry += clamped - (entry * std::abs(clamped)) / MaxHistory;
+}
+
+inline void updateGravityI16(int16_t &entry, int bonus) {
+    int val = entry;
+    const int clamped = std::clamp(bonus, -MaxHistory, MaxHistory);
+    val += clamped - (val * std::abs(clamped)) / MaxHistory;
+    entry = static_cast<int16_t>(std::clamp(val, -MaxHistory, MaxHistory));
+}
+
+inline void updateContinuationHistory(SearchState &state, int ply,
+                                      uint8_t movedByte, int to, int bonus) {
+    if (state.mem == nullptr) {
+        return;
+    }
+    const int pt = static_cast<int>(pieceByteType(movedByte));
+    for (int back = 0; back < 2; ++back) {
+        const int prevPly = ply - 1 - back;
+        if (prevPly >= 0 && state.prevToSq[prevPly] >= 0) {
+            const int prevPt = static_cast<int>(pieceByteType(state.prevMovedByte[prevPly]));
+            const int prevTo = state.prevToSq[prevPly];
+            updateGravityI16(state.mem->contHist[back][prevPt][prevTo][pt][to], bonus);
         }
-    }
-    std::swap(moves[index], moves[best]);
-    std::swap(scores[index], scores[best]);
-    if (tactical != nullptr) {
-        std::swap(tactical[index], tactical[best]);
-    }
-    if (losing != nullptr) {
-        std::swap(losing[index], losing[best]);
-    }
-    if (gain != nullptr) {
-        std::swap(gain[index], gain[best]);
     }
 }
 
+inline int readContinuationHistory(const SearchState &state, int ply,
+                                   FastPiece pt, int to) {
+    if (state.mem == nullptr) {
+        return 0;
+    }
+    int sum = 0;
+    for (int back = 0; back < 2; ++back) {
+        const int prevPly = ply - 1 - back;
+        if (prevPly >= 0 && state.prevToSq[prevPly] >= 0) {
+            const int prevPt = static_cast<int>(pieceByteType(state.prevMovedByte[prevPly]));
+            const int prevTo = state.prevToSq[prevPly];
+            sum += state.mem->contHist[back][prevPt][prevTo][static_cast<int>(pt)][to];
+        }
+    }
+    return sum;
+}
+
+struct ScoredMove {
+    FastMove move = NoFastMove;
+    int16_t seeOrGain = 0;
+    uint8_t flags = 0; // bit 0 = tactical, bit 1 = losingCapture
+    int32_t score = 0;
+};
+
+constexpr uint8_t FlagTactical = 1;
+constexpr uint8_t FlagLosing = 2;
+
+inline bool isTacticalMove(const FastBoard &pos, FastMove move) {
+    const int from = moveFrom(move);
+    const int to = moveTo(move);
+    return pos.board[to] != 0 || movePromo(move) != NoPiece ||
+           (pieceByteType(pos.board[from]) == Pawn && to == pos.epSquare);
+}
+
+inline int computeCaptureGain(const FastBoard &pos, FastMove move) {
+    const int from = moveFrom(move);
+    const int to = moveTo(move);
+    const uint8_t toByte = pos.board[to];
+    int gain = 0;
+    if (toByte != 0) {
+        gain += orderingPieceValue(pieceByteType(toByte));
+    } else if (pieceByteType(pos.board[from]) == Pawn && to == pos.epSquare) {
+        gain += orderingPieceValue(Pawn);
+    }
+    if (const FastPiece promo = movePromo(move); promo != NoPiece) {
+        gain += orderingPieceValue(promo);
+    }
+    return gain;
+}
+
+class MovePicker {
+public:
+    enum Stage : uint8_t {
+        StageTtMove,
+        StageGenTacticals,
+        StageGoodTacticals,
+        StageKiller0,
+        StageKiller1,
+        StageCounterMove,
+        StageGenQuiets,
+        StageQuiets,
+        StageBadTacticals,
+        StageDone
+    };
+
+    MovePicker(const FastBoard &pos, const CheckState &cs,
+               const SearchState &state, int ply, FastMove ttMove,
+               bool tacticalOnly)
+        : pos_(pos),
+          cs_(cs),
+          state_(state),
+          ply_(ply),
+          ttMove_(ttMove),
+          tacticalOnly_(tacticalOnly) {
+        if (ply < MaxSearchPly) {
+            killer0_ = state.killers[ply][0];
+            killer1_ = state.killers[ply][1];
+        }
+        if (state.mem != nullptr && ply > 0 && state.prevToSq[ply - 1] >= 0) {
+            counterMove_ = state.mem->counterMoves[state.prevMovedByte[ply - 1] & 15]
+                                                  [state.prevToSq[ply - 1]];
+        }
+        if (ttMove_ == NoFastMove) {
+            stage_ = StageGenTacticals;
+        }
+    }
+
+    bool next(ScoredMove &out) {
+        while (stage_ != StageDone) {
+            switch (stage_) {
+            case StageTtMove:
+                stage_ = StageGenTacticals;
+                if (ttMove_ != NoFastMove &&
+                    (!tacticalOnly_ || isTacticalMove(pos_, ttMove_)) &&
+                    pos_.isPseudoLegalMove(ttMove_) &&
+                    pos_.isLegalMove(ttMove_, cs_)) {
+                    out.move = ttMove_;
+                    out.flags = isTacticalMove(pos_, ttMove_) ? FlagTactical : 0;
+                    out.seeOrGain = static_cast<int16_t>(
+                        (out.flags & FlagTactical) ? computeCaptureGain(pos_, ttMove_) : 0);
+                    out.score = 2'000'000;
+                    return true;
+                }
+                break;
+
+            case StageGenTacticals:
+                generateTacticals();
+                stage_ = StageGoodTacticals;
+                break;
+
+            case StageGoodTacticals:
+                if (goodIdx_ < goodCount_) {
+                    int best = goodIdx_;
+                    for (int j = goodIdx_ + 1; j < goodCount_; ++j) {
+                        if (good_[j].score > good_[best].score) {
+                            best = j;
+                        }
+                    }
+                    std::swap(good_[goodIdx_], good_[best]);
+                    out = good_[goodIdx_++];
+                    if (pos_.isLegalMove(out.move, cs_)) {
+                        return true;
+                    }
+                    break;
+                }
+                stage_ = tacticalOnly_ ? StageDone : StageKiller0;
+                break;
+
+            case StageKiller0:
+                stage_ = StageKiller1;
+                if (killer0_ != NoFastMove && killer0_ != ttMove_ &&
+                    !isTacticalMove(pos_, killer0_) &&
+                    pos_.isPseudoLegalMove(killer0_) &&
+                    pos_.isLegalMove(killer0_, cs_)) {
+                    out = {killer0_, 0, 0, 800'000};
+                    return true;
+                }
+                break;
+
+            case StageKiller1:
+                stage_ = StageCounterMove;
+                if (killer1_ != NoFastMove && killer1_ != ttMove_ &&
+                    killer1_ != killer0_ &&
+                    !isTacticalMove(pos_, killer1_) &&
+                    pos_.isPseudoLegalMove(killer1_) &&
+                    pos_.isLegalMove(killer1_, cs_)) {
+                    out = {killer1_, 0, 0, 799'000};
+                    return true;
+                }
+                break;
+
+            case StageCounterMove:
+                stage_ = StageGenQuiets;
+                if (counterMove_ != NoFastMove && counterMove_ != ttMove_ &&
+                    counterMove_ != killer0_ && counterMove_ != killer1_ &&
+                    !isTacticalMove(pos_, counterMove_) &&
+                    pos_.isPseudoLegalMove(counterMove_) &&
+                    pos_.isLegalMove(counterMove_, cs_)) {
+                    out = {counterMove_, 0, 0, 798'000};
+                    return true;
+                }
+                break;
+
+            case StageGenQuiets:
+                generateQuiets();
+                stage_ = StageQuiets;
+                break;
+
+            case StageQuiets:
+                if (quietIdx_ < quietCount_) {
+                    int best = quietIdx_;
+                    for (int j = quietIdx_ + 1; j < quietCount_; ++j) {
+                        if (quiets_[j].score > quiets_[best].score) {
+                            best = j;
+                        }
+                    }
+                    std::swap(quiets_[quietIdx_], quiets_[best]);
+                    out = quiets_[quietIdx_++];
+                    if (pos_.isLegalMove(out.move, cs_)) {
+                        return true;
+                    }
+                    break;
+                }
+                stage_ = StageBadTacticals;
+                break;
+
+            case StageBadTacticals:
+                if (badIdx_ < badCount_) {
+                    int best = badIdx_;
+                    for (int j = badIdx_ + 1; j < badCount_; ++j) {
+                        if (bad_[j].score > bad_[best].score) {
+                            best = j;
+                        }
+                    }
+                    std::swap(bad_[badIdx_], bad_[best]);
+                    out = bad_[badIdx_++];
+                    if (pos_.isLegalMove(out.move, cs_)) {
+                        return true;
+                    }
+                    break;
+                }
+                stage_ = StageDone;
+                break;
+
+            case StageDone:
+                return false;
+            }
+        }
+        return false;
+    }
+
+private:
+    void generateTacticals() {
+        FastMove raw[MaxMoves];
+        const int count = pos_.generateTacticalMoves(raw);
+        for (int i = 0; i < count; ++i) {
+            const FastMove m = raw[i];
+            if (m == ttMove_) {
+                continue;
+            }
+            const int from = moveFrom(m);
+            const int to = moveTo(m);
+            const uint8_t fromByte = pos_.board[from];
+            const uint8_t toByte = pos_.board[to];
+            const FastPiece fromPt = pieceByteType(fromByte);
+            const FastPiece toPt = pieceByteType(toByte);
+            const FastPiece promo = movePromo(m);
+            const bool isEp = toByte == 0 && fromPt == Pawn && to == pos_.epSquare;
+            const bool isCapture = toByte != 0 || isEp;
+            const int gain = computeCaptureGain(pos_, m);
+
+            if (isCapture) {
+                const int targetVal =
+                    toByte != 0 ? orderingPieceValue(toPt) : orderingPieceValue(Pawn);
+                const int fromVal = orderingPieceValue(fromPt);
+                const int promoBonus = promo != NoPiece ? orderingPieceValue(promo) : 0;
+                const int capHist =
+                    state_.mem != nullptr
+                        ? state_.mem->captureHistory[fromByte & 15][to]
+                                                    [isEp ? Pawn : toPt]
+                        : 0;
+                if (targetVal >= fromVal) {
+                    good_[goodCount_++] = {
+                        m, static_cast<int16_t>(gain), FlagTactical,
+                        1'000'000 + 16 * targetVal - fromVal + promoBonus + capHist / 16};
+                } else {
+                    const int see = seeValueFast(pos_, m);
+                    if (see >= 0) {
+                        good_[goodCount_++] = {
+                            m, static_cast<int16_t>(gain), FlagTactical,
+                            1'000'000 + 16 * targetVal - fromVal + promoBonus + capHist / 16};
+                    } else {
+                        bad_[badCount_++] = {
+                            m, static_cast<int16_t>(see),
+                            static_cast<uint8_t>(FlagTactical | FlagLosing),
+                            -200'000 + see};
+                    }
+                }
+            } else {
+                // Quiet promotion.
+                if (promo == Queen) {
+                    good_[goodCount_++] = {
+                        m, static_cast<int16_t>(gain), FlagTactical,
+                        900'000 + orderingPieceValue(promo)};
+                } else {
+                    bad_[badCount_++] = {
+                        m, static_cast<int16_t>(gain), FlagTactical,
+                        -250'000 + orderingPieceValue(promo)};
+                }
+            }
+        }
+    }
+
+    void generateQuiets() {
+        FastMove raw[MaxMoves];
+        const int count = pos_.generateQuietMoves(raw);
+        const FastColor us = static_cast<FastColor>(pos_.sideToMove);
+        for (int i = 0; i < count; ++i) {
+            const FastMove m = raw[i];
+            if (m == ttMove_ || m == killer0_ || m == killer1_ ||
+                m == counterMove_) {
+                continue;
+            }
+            const int from = moveFrom(m);
+            const int to = moveTo(m);
+            const FastPiece pt = pieceByteType(pos_.board[from]);
+            const int mainH =
+                state_.mem != nullptr ? state_.mem->mainHistory[us][from][to] : 0;
+            const int contH = readContinuationHistory(state_, ply_, pt, to);
+            quiets_[quietCount_++] = {m, 0, 0, mainH + contH};
+        }
+    }
+
+    const FastBoard &pos_;
+    const CheckState &cs_;
+    const SearchState &state_;
+    int ply_ = 0;
+    FastMove ttMove_ = NoFastMove;
+    FastMove killer0_ = NoFastMove;
+    FastMove killer1_ = NoFastMove;
+    FastMove counterMove_ = NoFastMove;
+    bool tacticalOnly_ = false;
+    Stage stage_ = StageTtMove;
+
+    ScoredMove good_[MaxMoves];
+    ScoredMove quiets_[MaxMoves];
+    ScoredMove bad_[MaxMoves];
+    int goodCount_ = 0;
+    int goodIdx_ = 0;
+    int quietCount_ = 0;
+    int quietIdx_ = 0;
+    int badCount_ = 0;
+    int badIdx_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Quiescence & Negamax Search.
+// ---------------------------------------------------------------------------
+
 int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
+               bool pvNode, const CheckState *precomputedCs,
                SearchState &state) {
     if (limitsReached(state)) {
         return 0;
     }
 
     const FastColor side = static_cast<FastColor>(pos.sideToMove);
-    const bool inCheck = pos.isInCheck(side);
+    const CheckState cs =
+        precomputedCs != nullptr ? *precomputedCs : pos.computeCheckState();
+    const bool inCheck = cs.checkers != 0;
 
     if (isPathDraw(pos, state, ply, inCheck)) {
         return 0;
     }
 
+    const bool useTable = state.table != nullptr;
+    const quint64 key = useTable ? pos.hash : 0;
+    const int qTtDepth = inCheck ? 0 : -1;
+    FastMove ttMove = NoFastMove;
+    bool hasTtMove = false;
+    int ttValue = 0;
+    int ttStaticEval = TtNoEval;
+    bool ttPv = pvNode;
+    int hitFlag = TtEmpty;
+    int hitValue = 0;
+
+    if (useTable && probeTable(state, key, ply, qTtDepth, alpha, beta,
+                             pos.halfmoveClock, ttMove, hasTtMove, ttValue,
+                             ttStaticEval, ttPv, hitFlag, hitValue)) {
+        if (!pvNode) {
+            return ttValue;
+        }
+    }
+
     int best = -SearchInfinity;
+    int rawStaticEval = TtNoEval;
     if (!inCheck) {
-        const int standPat = leafScore(pos, false, state, ply);
+        if (ttStaticEval != TtNoEval) {
+            rawStaticEval = ttStaticEval;
+        } else {
+            rawStaticEval = leafScore(pos, false, state, ply);
+            if (useTable && hitFlag == TtEmpty && !state.stopped) {
+                storeTable(state, key, TtEvalOnlyDepth, 0, rawStaticEval,
+                           TtUpper, ttPv, NoFastMove);
+            }
+        }
+        int standPat = rawStaticEval;
+        if (hitFlag == TtExact ||
+            (hitFlag == TtLower && hitValue > standPat) ||
+            (hitFlag == TtUpper && hitValue < standPat)) {
+            standPat = hitValue;
+        }
         if (standPat >= beta) {
             return standPat;
         }
@@ -488,64 +1038,70 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
         return inCheck ? leafScore(pos, true, state, ply) : best;
     }
 
-    FastMove moves[MaxMoves];
-    int scores[MaxMoves];
-    bool losing[MaxMoves];
-    int gains[MaxMoves];
-    const int count = inCheck ? pos.generatePseudoLegalMoves(moves)
-                              : pos.generateTacticalMoves(moves);
-    for (int i = 0; i < count; ++i) {
-        const MoveOrdering ordering =
-            computeMoveOrdering(pos, moves[i], state, ply, NoFastMove, false);
-        scores[i] = ordering.score;
-        losing[i] = ordering.losingCapture;
-        gains[i] = ordering.gain;
-    }
-
+    const int alphaOriginal = alpha;
+    FastMove bestMove = NoFastMove;
     bool anyLegal = false;
-    for (int i = 0; i < count; ++i) {
-        selectNextMove(moves, scores, i, count, nullptr, losing, gains);
-        const FastMove move = moves[i];
+
+    MovePicker picker(pos, cs, state, ply, ttMove, /*tacticalOnly=*/!inCheck);
+    ScoredMove sm;
+    while (picker.next(sm)) {
+        const FastMove move = sm.move;
         if (!inCheck) {
-            if (best + gains[i] + DeltaPruningMargin <= alpha) {
+            if ((sm.flags & FlagLosing) != 0) {
                 continue;
             }
-            if (losing[i]) {
+            if (best + sm.seeOrGain + DeltaPruningMargin <= alpha) {
                 continue;
             }
         }
 
-        FastUndo undo;
-        if (!pos.makeMove(move, undo)) {
-            continue;
-        }
-        pushNnueMove(pos, move, undo, side, ply, state);
         anyLegal = true;
-        const int score =
-            -quiescence(pos, depth - 1, -beta, -alpha, ply + 1, state);
+        FastUndo undo;
+        pos.makeMoveUnchecked(move, undo, /*updatePawnHash=*/state.nnue == nullptr);
+        if (useTable) {
+            CHESSGUI_PREFETCH(&state.table[pos.hash & state.tableMask]);
+        }
+        pushLazyNnueMove(move, undo, side, ply, state);
+        const CheckState childCs = pos.computeCheckState();
+        const int score = -quiescence(pos, depth - 1, -beta, -alpha, ply + 1,
+                                      pvNode, &childCs, state);
         pos.unmakeMove(move, undo);
 
-        if (score >= beta) {
-            return score;
+        if (state.stopped) {
+            return 0;
         }
         if (score > best) {
             best = score;
-        }
-        if (score > alpha) {
-            alpha = score;
+            bestMove = move;
+            if (score > alpha) {
+                alpha = score;
+                if (score >= beta) {
+                    break;
+                }
+            }
         }
     }
 
     if (!anyLegal && inCheck) {
         return -MateScore + ply;
     }
+
+    if (useTable && !state.stopped && best > -SearchInfinity) {
+        const int flag = best <= alphaOriginal
+                             ? TtUpper
+                             : (best >= beta ? TtLower : TtExact);
+        storeTable(state, key, qTtDepth, valueToTable(best, ply), rawStaticEval,
+                   flag, ttPv, bestMove);
+    }
     return best;
 }
 
 int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
-            int ply, SearchState &state) {
+            int ply, bool pvNode, const CheckState *precomputedCs,
+            int extensionsUsed, SearchState &state) {
     if (depth <= 0 || ply >= MaxSearchPly) {
-        return quiescence(pos, quiescenceDepth, alpha, beta, ply, state);
+        return quiescence(pos, quiescenceDepth, alpha, beta, ply, pvNode,
+                          precomputedCs, state);
     }
 
     if (limitsReached(state)) {
@@ -553,219 +1109,370 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
     }
 
     const FastColor side = static_cast<FastColor>(pos.sideToMove);
-    const bool inCheck = pos.isInCheck(side);
+    const CheckState cs =
+        precomputedCs != nullptr ? *precomputedCs : pos.computeCheckState();
+    const bool inCheck = cs.checkers != 0;
 
     if (isPathDraw(pos, state, ply, inCheck)) {
         return 0;
     }
 
-    const bool useTable = state.table != nullptr;
-    const quint64 key = useTable ? pos.hash : 0;
-    FastMove tableMove = NoFastMove;
-    bool hasTableMove = false;
-    int tableValue = 0;
-    if (probeTable(state, key, ply, depth, alpha, beta, tableMove,
-                   hasTableMove, tableValue)) {
-        return tableValue;
+    // Mate distance pruning.
+    alpha = std::max(alpha, -MateScore + ply);
+    beta = std::min(beta, MateScore - ply - 1);
+    if (alpha >= beta) {
+        return alpha;
     }
 
-    if (!inCheck && depth >= 3 && std::abs(beta) < MateThreshold &&
-        !state.nullMove && pos.hasNonPawnMaterial(side)) {
+    const bool useTable = state.table != nullptr;
+    const quint64 key = useTable ? pos.hash : 0;
+    FastMove ttMove = NoFastMove;
+    bool hasTtMove = false;
+    int ttValue = 0;
+    int ttStaticEval = TtNoEval;
+    bool ttPv = pvNode;
+    int hitFlag = TtEmpty;
+    int hitValue = 0;
+
+    if (useTable && probeTable(state, key, ply, depth, alpha, beta,
+                             pos.halfmoveClock, ttMove, hasTtMove, ttValue,
+                             ttStaticEval, ttPv, hitFlag, hitValue)) {
+        if (!pvNode) {
+            return ttValue;
+        }
+    }
+
+    // Internal Iterative Reductions (IIR).
+    if (depth >= 4 && !hasTtMove && !inCheck) {
+        --depth;
+    }
+
+    // Static evaluation & `improving` flag.
+    int rawStaticEval = TtNoEval;
+    int eval = 0;
+    bool improving = false;
+    if (inCheck) {
+        state.staticEvals[ply] = 0;
+    } else {
+        if (ttStaticEval != TtNoEval) {
+            rawStaticEval = ttStaticEval;
+        } else {
+            rawStaticEval = leafScore(pos, false, state, ply);
+            if (useTable && hitFlag == TtEmpty && !state.stopped) {
+                storeTable(state, key, TtEvalOnlyDepth, 0, rawStaticEval,
+                           TtUpper, ttPv, NoFastMove);
+            }
+        }
+        state.staticEvals[ply] = rawStaticEval;
+        eval = rawStaticEval;
+        if (hitFlag == TtExact ||
+            (hitFlag == TtLower && hitValue > eval) ||
+            (hitFlag == TtUpper && hitValue < eval)) {
+            eval = hitValue;
+        }
+        if (ply >= 2 && state.staticEvals[ply - 2] != 0) {
+            improving = rawStaticEval > state.staticEvals[ply - 2];
+        }
+    }
+
+    // Reverse Futility Pruning (Static Null Move Pruning).
+    if (!pvNode && !inCheck && depth <= 6 && std::abs(beta) < MateThreshold &&
+        std::abs(eval) < MateThreshold) {
+        const int rfpMargin = (improving ? 65 : 85) * depth;
+        if (eval - rfpMargin >= beta) {
+            return eval;
+        }
+    }
+
+    // Razoring.
+    if (!pvNode && !inCheck && depth <= 2 && std::abs(alpha) < MateThreshold &&
+        std::popcount(pos.occupancy()) > 6) {
+        const int razorMargin = 300 + 250 * depth;
+        if (eval + razorMargin <= alpha) {
+            const int q = quiescence(pos, quiescenceDepth, alpha, alpha + 1,
+                                     ply, false, &cs, state);
+            if (state.stopped) {
+                return 0;
+            }
+            if (q <= alpha) {
+                return q;
+            }
+        }
+    }
+
+    // Adaptive Null Move Pruning with zugzwang verification.
+    if (!pvNode && !inCheck && !state.nullMove && depth >= 3 &&
+        eval >= beta && std::abs(beta) < MateThreshold &&
+        pos.hasNonPawnMaterial(side) && ply >= state.nmpMinPly) {
+        const int R = 3 + depth / 6 + std::min((eval - beta) / 200, 3);
+        const int nextDepth = std::max(0, depth - R);
         FastNullUndo nullUndo;
         if (pos.makeNullMove(nullUndo)) {
-            pushNnueNullMove(ply, state);
-            const int previousNullPly = state.lastNullPly;
+            pushLazyNnueNullMove(ply, state);
+            const int prevLastNull = state.lastNullKeyIndex;
             state.nullMove = true;
-            state.lastNullPly = ply;
-            const int score = -negamax(pos, depth - 1 - NullMoveReduction,
-                                       quiescenceDepth, -beta, -beta + 1,
-                                       ply + 1, state);
+            state.lastNullKeyIndex = state.rootKeyIndex + ply;
+            state.prevMovedByte[ply] = 0;
+            state.prevToSq[ply] = -1;
+            const int nullScore =
+                -negamax(pos, nextDepth, quiescenceDepth, -beta, -beta + 1,
+                         ply + 1, false, nullptr, extensionsUsed, state);
             state.nullMove = false;
-            state.lastNullPly = previousNullPly;
+            state.lastNullKeyIndex = prevLastNull;
             pos.unmakeNullMove(nullUndo);
             if (state.stopped) {
                 return 0;
             }
-            if (score >= beta) {
-                return beta;
+            if (nullScore >= beta) {
+                const int safeScore =
+                    nullScore >= MateThreshold ? beta : nullScore;
+                if (depth < 10 && pos.nonPawnCount[side] > 1) {
+                    return safeScore;
+                }
+                // Verification search with null-move disabled for a subtree.
+                const int prevNmpMinPly = state.nmpMinPly;
+                state.nmpMinPly = ply + nextDepth * 3 / 4 + 1;
+                const int verifyScore =
+                    negamax(pos, nextDepth, quiescenceDepth, beta - 1, beta,
+                            ply, false, &cs, extensionsUsed, state);
+                state.nmpMinPly = prevNmpMinPly;
+                if (state.stopped) {
+                    return 0;
+                }
+                if (verifyScore >= beta) {
+                    return safeScore;
+                }
             }
         }
     }
 
     const int alphaOriginal = alpha;
-    FastMove moves[MaxMoves];
-    int scores[MaxMoves];
-    bool tacticalFlags[MaxMoves];
-    bool losingFlags[MaxMoves];
-    const int count = pos.generatePseudoLegalMoves(moves);
-    for (int i = 0; i < count; ++i) {
-        const MoveOrdering ordering =
-            computeMoveOrdering(pos, moves[i], state, ply, tableMove,
-                                hasTableMove);
-        scores[i] = ordering.score;
-        tacticalFlags[i] = ordering.tactical;
-        losingFlags[i] = ordering.losingCapture;
-    }
-
-    bool anyLegal = false;
-    const bool futileNode = depth == 1 && !inCheck;
-    int staticEval = 0;
-    if (futileNode) {
-        staticEval = leafScore(pos, inCheck, state, ply);
-    }
-    int best = futileNode ? staticEval : -SearchInfinity;
+    int best = -SearchInfinity;
     FastMove bestMove = NoFastMove;
-    for (int i = 0; i < count; ++i) {
-        selectNextMove(moves, scores, i, count, tacticalFlags, losingFlags);
-        const FastMove move = moves[i];
-        const bool tactical = tacticalFlags[i];
+    bool anyLegal = false;
+    int movesSearched = 0;
+    int quietsSearched = 0;
+    FastMove searchedQuiets[MaxMoves];
+    int searchedQuietCount = 0;
+    FastMove searchedCaptures[MaxMoves];
+    int searchedCaptureCount = 0;
 
-        if (futileNode && !tactical && std::abs(alpha) < MateThreshold &&
-            staticEval + FutilityMargin <= alpha) {
-            continue;
+    MovePicker picker(pos, cs, state, ply, ttMove, /*tacticalOnly=*/false);
+    ScoredMove sm;
+    while (picker.next(sm)) {
+        anyLegal = true;
+        const FastMove move = sm.move;
+        const bool tactical = (sm.flags & FlagTactical) != 0;
+        const bool losing = (sm.flags & FlagLosing) != 0;
+        const int from = moveFrom(move);
+        const int to = moveTo(move);
+        const uint8_t movedByte = pos.board[from];
+        const FastPiece movedPt = pieceByteType(movedByte);
+
+        const bool moveGivesCheck =
+            (movesSearched >= 1 && !pvNode && !inCheck &&
+             best > -MateThreshold && std::abs(alpha) < MateThreshold &&
+             depth <= 3)
+                ? pos.givesCheck(move)
+                : false;
+
+        if (movesSearched >= 1 && !pvNode && !inCheck &&
+            best > -MateThreshold && std::abs(alpha) < MateThreshold &&
+            !moveGivesCheck) {
+            if (!tactical) {
+                // Late Move Pruning (LMP).
+                if (depth <= 3) {
+                    const int lmpLimit =
+                        (3 + depth * depth) / (improving ? 1 : 2);
+                    if (quietsSearched >= lmpLimit) {
+                        continue;
+                    }
+                    // Multi-depth Futility Pruning.
+                    const int futMargin = 120 + 100 * depth;
+                    if (eval + futMargin <= alpha) {
+                        continue;
+                    }
+                }
+            } else if (losing && depth <= 3) {
+                // SEE pruning of losing captures at shallow depths.
+                if (sm.seeOrGain < -80 * depth * depth) {
+                    continue;
+                }
+            }
         }
 
-        if (futileNode && losingFlags[i]) {
-            continue;
+        if (!tactical) {
+            ++quietsSearched;
+            if (searchedQuietCount < MaxMoves) {
+                searchedQuiets[searchedQuietCount++] = move;
+            }
+        } else if (pos.board[to] != 0 ||
+                   (movedPt == Pawn && to == pos.epSquare)) {
+            if (searchedCaptureCount < MaxMoves) {
+                searchedCaptures[searchedCaptureCount++] = move;
+            }
         }
 
         FastUndo undo;
-        if (!pos.makeMove(move, undo)) {
-            continue;
+        pos.makeMoveUnchecked(move, undo, /*updatePawnHash=*/state.nnue == nullptr);
+        if (useTable) {
+            CHESSGUI_PREFETCH(&state.table[pos.hash & state.tableMask]);
         }
-        pushNnueMove(pos, move, undo, side, ply, state);
-        const bool firstMove = !anyLegal;
-        anyLegal = true;
-        const bool givesCheck = pos.isInCheck(static_cast<FastColor>(pos.sideToMove));
-        int childDepth = depth - 1;
+        pushLazyNnueMove(move, undo, side, ply, state);
+        state.prevMovedByte[ply] = movedByte;
+        state.prevToSq[ply] = static_cast<int8_t>(to);
+
+        const CheckState childCs = pos.computeCheckState();
+        const bool givesCheck = childCs.checkers != 0;
+
+        int extension = 0;
+        if (givesCheck && !inCheck && extensionsUsed < MaxCheckExtensions &&
+            ply < 2 * state.rootDepth) {
+            extension = 1;
+        }
+        const int newDepth = depth - 1 + extension;
+        const int nextExt = extensionsUsed + extension;
+
         int reduction = 0;
-        if (depth >= 3 && !tactical && !inCheck && i >= 3 && !givesCheck &&
-            alpha > -MateThreshold && beta < MateThreshold) {
-            reduction = i >= 8 ? 2 : 1;
-            if (reduction > childDepth) {
-                reduction = childDepth;
+        if (depth >= 3 && movesSearched >= (pvNode ? 3 : 2) &&
+            (!tactical || losing)) {
+            reduction = LmrTable[std::min(depth, 63)][std::min(movesSearched + 1, 63)];
+            if (pvNode || ttPv) {
+                --reduction;
             }
-            childDepth -= reduction;
+            if (!improving) {
+                ++reduction;
+            }
+            if (givesCheck || inCheck) {
+                --reduction;
+            }
+            if (ply < MaxSearchPly &&
+                (move == state.killers[ply][0] || move == state.killers[ply][1])) {
+                --reduction;
+            }
+            if (!tactical && state.mem != nullptr) {
+                const int h = state.mem->mainHistory[side][from][to] +
+                              readContinuationHistory(state, ply, movedPt, to);
+                reduction -= std::clamp(h / 8192, -2, 2);
+            }
+            reduction = std::clamp(reduction, 0, std::max(0, newDepth - 1));
         }
-        const int extension = givesCheck && !inCheck ? 1 : 0;
-        childDepth += extension;
 
         int score = 0;
-        if (firstMove) {
-            score = -negamax(pos, childDepth, quiescenceDepth, -beta, -alpha,
-                             ply + 1, state);
+        if (movesSearched == 0) {
+            score = -negamax(pos, newDepth, quiescenceDepth, -beta, -alpha,
+                             ply + 1, pvNode, &childCs, nextExt, state);
         } else {
-            score = -negamax(pos, childDepth, quiescenceDepth, -alpha - 1,
-                             -alpha, ply + 1, state);
+            score = -negamax(pos, newDepth - reduction, quiescenceDepth,
+                             -alpha - 1, -alpha, ply + 1, false, &childCs,
+                             nextExt, state);
+            if (reduction > 0 && score > alpha && !state.stopped) {
+                score = -negamax(pos, newDepth, quiescenceDepth, -alpha - 1,
+                                 -alpha, ply + 1, false, &childCs, nextExt,
+                                 state);
+            }
+            if (pvNode && score > alpha && score < beta && !state.stopped) {
+                score = -negamax(pos, newDepth, quiescenceDepth, -beta, -alpha,
+                                 ply + 1, true, &childCs, nextExt, state);
+            }
         }
-        if (reduction > 0 && score > alpha) {
-            score = -negamax(pos, depth - 1 + extension, quiescenceDepth,
-                             -alpha - 1, -alpha, ply + 1, state);
-        }
-        if (!firstMove && score > alpha && score < beta) {
-            score = -negamax(pos, depth - 1 + extension, quiescenceDepth,
-                             -beta, -alpha, ply + 1, state);
-        }
+
         pos.unmakeMove(move, undo);
+        ++movesSearched;
+
+        if (state.stopped) {
+            return 0;
+        }
 
         if (score > best) {
             best = score;
             bestMove = move;
-        }
-        if (score >= beta) {
-            if (!tactical && ply < MaxSearchPly) {
-                if (state.killers[ply][0] != move) {
-                    state.killers[ply][1] = state.killers[ply][0];
-                    state.killers[ply][0] = move;
+            if (score > alpha) {
+                alpha = score;
+                if (score >= beta) {
+                    const int bonus =
+                        std::min(1600, 16 * depth * depth + 32 * depth - 16);
+                    if (!tactical) {
+                        if (ply < MaxSearchPly && state.killers[ply][0] != move) {
+                            state.killers[ply][1] = state.killers[ply][0];
+                            state.killers[ply][0] = move;
+                        }
+                        if (state.mem != nullptr) {
+                            if (ply > 0 && state.prevToSq[ply - 1] >= 0) {
+                                state.mem->counterMoves[state.prevMovedByte[ply - 1] & 15]
+                                                       [state.prevToSq[ply - 1]] = move;
+                            }
+                            updateGravity(state.mem->mainHistory[side][from][to],
+                                          bonus);
+                            updateContinuationHistory(state, ply, movedByte, to,
+                                                      bonus);
+                            for (int q = 0; q < searchedQuietCount - 1; ++q) {
+                                const FastMove qm = searchedQuiets[q];
+                                updateGravity(
+                                    state.mem->mainHistory[side][moveFrom(qm)]
+                                                          [moveTo(qm)],
+                                    -bonus);
+                                updateContinuationHistory(
+                                    state, ply, pos.board[moveFrom(qm)],
+                                    moveTo(qm), -bonus);
+                            }
+                            for (int c = 0; c < searchedCaptureCount; ++c) {
+                                const FastMove cm = searchedCaptures[c];
+                                const int cTo = moveTo(cm);
+                                const uint8_t cFromB = pos.board[moveFrom(cm)];
+                                const FastPiece capPt =
+                                    pos.board[cTo] != 0
+                                        ? pieceByteType(pos.board[cTo])
+                                        : Pawn;
+                                updateGravity(
+                                    state.mem->captureHistory[cFromB & 15][cTo][capPt],
+                                    -bonus / 2);
+                            }
+                        }
+                    } else if (state.mem != nullptr &&
+                               (pos.board[to] != 0 ||
+                                (movedPt == Pawn && to == pos.epSquare))) {
+                        const FastPiece capPt =
+                            pos.board[to] != 0 ? pieceByteType(pos.board[to]) : Pawn;
+                        updateGravity(
+                            state.mem->captureHistory[movedByte & 15][to][capPt],
+                            bonus);
+                        for (int c = 0; c < searchedCaptureCount - 1; ++c) {
+                            const FastMove cm = searchedCaptures[c];
+                            const int cTo = moveTo(cm);
+                            const uint8_t cFromB = pos.board[moveFrom(cm)];
+                            const FastPiece prevCapPt =
+                                pos.board[cTo] != 0
+                                    ? pieceByteType(pos.board[cTo])
+                                    : Pawn;
+                            updateGravity(
+                                state.mem->captureHistory[cFromB & 15][cTo][prevCapPt],
+                                -bonus);
+                        }
+                    }
+                    break;
                 }
-                state.history[side][moveFrom(move)][moveTo(move)] +=
-                    depth * depth;
             }
-            break;
-        }
-        if (score > alpha) {
-            alpha = score;
         }
     }
 
     if (!anyLegal) {
-        if (inCheck) {
-            return -MateScore + ply;
-        }
-        return futileNode ? staticEval : 0;
+        return inCheck ? (-MateScore + ply) : 0;
     }
 
-    if (useTable && !state.stopped) {
+    if (useTable && !state.stopped && best > -SearchInfinity) {
         const int flag = best <= alphaOriginal
                              ? TtUpper
                              : (best >= beta ? TtLower : TtExact);
-        storeTable(state, key, depth, valueToTable(best, ply), flag, bestMove);
+        storeTable(state, key, depth, valueToTable(best, ply), rawStaticEval,
+                   flag, ttPv, bestMove);
     }
     return best;
 }
 
-struct RootResult {
-    int score = -SearchInfinity;
-    int nodes = 0;
-    bool aborted = false;
-    FastMove move = NoFastMove;
-};
-
-RootResult searchRootChunk(const FastBoard &rootBoard, const FastMove *moves,
-                           const std::vector<int> &indices, int depth,
-                           int quiescenceDepth, int alpha, int beta,
-                           std::atomic<int> &sharedAlpha,
-                           std::atomic<bool> &stop, TtEntry *table,
-                           quint64 tableMask, const SearchControl *control,
-                           const Nnue::Network *nnue) {
-    FastBoard root = rootBoard;
-    SearchState state;
-    state.table = table;
-    state.tableMask = tableMask;
-    state.control = control;
-    state.nnue = nnue;
-    if (nnue != nullptr) {
-        state.nnueStack =
-            std::make_unique<std::array<Nnue::Accumulator, MaxSearchPly + 2>>();
-        nnue->refreshAccumulator(root, (*state.nnueStack)[0]);
-    }
-    state.pathKeys[0] = root.hash;
-
-    const FastColor rootSide = static_cast<FastColor>(root.sideToMove);
-    RootResult result;
-    for (const int index : indices) {
-        if (stop.load(std::memory_order_relaxed) || state.stopped) {
-            break;
-        }
-        const FastMove move = moves[index];
-        FastUndo undo;
-        if (!root.makeMove(move, undo)) {
-            continue;
-        }
-        pushNnueMove(root, move, undo, rootSide, 0, state);
-        const int windowAlpha = sharedAlpha.load(std::memory_order_relaxed);
-        const int score = -negamax(root, depth - 1, quiescenceDepth, -beta,
-                                   -windowAlpha, 1, state);
-        root.unmakeMove(move, undo);
-
-        if (score > result.score) {
-            result.score = score;
-            result.move = move;
-        }
-        int current = sharedAlpha.load(std::memory_order_relaxed);
-        while (score > current &&
-               !sharedAlpha.compare_exchange_weak(
-                   current, score, std::memory_order_relaxed)) {
-        }
-        if (score >= beta) {
-            stop.store(true, std::memory_order_relaxed);
-            break;
-        }
-    }
-    result.nodes = state.nodes;
-    result.aborted = state.stopped;
-    return result;
-}
+// ---------------------------------------------------------------------------
+// Thread pool & Lazy SMP root orchestration.
+// ---------------------------------------------------------------------------
 
 std::atomic<int> searchThreadOverride{0};
 
@@ -896,59 +1603,107 @@ private:
     bool quit_ = false;
 };
 
-RootResult parallelRootSearch(const FastBoard &rootBoard, const FastMove *moves,
-                              int moveCount, int depth, int quiescenceDepth,
-                              int alpha, int beta, TtEntry *table,
-                              quint64 tableMask, const SearchControl *control,
-                              const Nnue::Network *nnue) {
-    const int workers = std::min(rootWorkerLimit(), std::min(moveCount, 16));
+struct RootIterationResult {
+    int score = -SearchInfinity;
+    FastMove move = NoFastMove;
+    bool aborted = false;
+};
 
-    std::atomic<int> sharedAlpha{alpha};
-    std::atomic<bool> stop{false};
+void initSearchState(SearchState &state, const FastBoard &rootBoard,
+                     const std::vector<quint64> &preRootKeys, int targetDepth,
+                     TtBucket *table, quint64 tableMask, uint8_t ttGen,
+                     SearchControl *control, const Nnue::Network *nnue,
+                     uint64_t clearEpoch) {
+    state.mem = &threadWorkerMemory();
+    state.mem->prepareForSearch(targetDepth, clearEpoch);
+    state.table = table;
+    state.tableMask = tableMask;
+    state.ttGen = ttGen;
+    state.control = control;
+    state.nnue = nnue;
+    state.rootDepth = targetDepth;
+    state.clearPerSearch();
 
-    if (depth < 3 || workers <= 1) {
-        std::vector<int> indices(static_cast<std::size_t>(moveCount));
-        for (int i = 0; i < moveCount; ++i) {
-            indices[static_cast<std::size_t>(i)] = i;
-        }
-        return searchRootChunk(rootBoard, moves, indices, depth,
-                               quiescenceDepth, alpha, beta, sharedAlpha, stop,
-                               table, tableMask, control, nnue);
+    state.rootKeyIndex = static_cast<int>(preRootKeys.size());
+    for (int i = 0; i < state.rootKeyIndex; ++i) {
+        state.repKeys[i] = preRootKeys[static_cast<std::size_t>(i)];
     }
+    state.repKeys[state.rootKeyIndex] = rootBoard.repetitionHash();
 
-    SearchPool &pool = SearchPool::instance();
-    std::vector<std::vector<int>> chunks(static_cast<std::size_t>(workers));
+    if (nnue != nullptr) {
+        nnue->refreshPerspectiveWithCache(rootBoard, White,
+                                          state.mem->nnueStack.acc[0],
+                                          state.mem->finnyTable);
+        nnue->refreshPerspectiveWithCache(rootBoard, Black,
+                                          state.mem->nnueStack.acc[0],
+                                          state.mem->finnyTable);
+    }
+}
+
+RootIterationResult searchRootIteration(FastBoard &pos,
+                                        const FastMove *orderedMoves,
+                                        int moveCount, int depth,
+                                        int quiescenceDepth, int alpha,
+                                        int beta, SearchState &state) {
+    RootIterationResult out;
+    const FastColor rootSide = static_cast<FastColor>(pos.sideToMove);
+    state.rootDepth = depth;
+
     for (int i = 0; i < moveCount; ++i) {
-        chunks[static_cast<std::size_t>(i % workers)].push_back(i);
-    }
-    std::vector<RootResult> results(static_cast<std::size_t>(workers));
+        if (state.stopped) {
+            out.aborted = true;
+            break;
+        }
+        const FastMove move = orderedMoves[i];
+        const int to = moveTo(move);
+        const uint8_t movedByte = pos.board[moveFrom(move)];
+        FastUndo undo;
+        pos.makeMoveUnchecked(move, undo, /*updatePawnHash=*/state.nnue == nullptr);
+        if (state.table != nullptr) {
+            CHESSGUI_PREFETCH(&state.table[pos.hash & state.tableMask]);
+        }
+        pushLazyNnueMove(move, undo, rootSide, 0, state);
+        state.prevMovedByte[0] = movedByte;
+        state.prevToSq[0] = static_cast<int8_t>(to);
+        const CheckState childCs = pos.computeCheckState();
 
-    pool.run(workers, [&rootBoard, moves, &chunks, &results, depth,
-                       quiescenceDepth, alpha, beta, &sharedAlpha, &stop, table,
-                       tableMask, control, nnue](int worker) {
-        results[static_cast<std::size_t>(worker)] = searchRootChunk(
-            rootBoard, moves, chunks[static_cast<std::size_t>(worker)], depth,
-            quiescenceDepth, alpha, beta, sharedAlpha, stop, table, tableMask,
-            control, nnue);
-    });
+        int score = 0;
+        if (i == 0) {
+            score = -negamax(pos, depth - 1, quiescenceDepth, -beta, -alpha,
+                             1, true, &childCs, 0, state);
+        } else {
+            score = -negamax(pos, depth - 1, quiescenceDepth, -alpha - 1,
+                             -alpha, 1, false, &childCs, 0, state);
+            if (score > alpha && score < beta && !state.stopped) {
+                score = -negamax(pos, depth - 1, quiescenceDepth, -beta,
+                                 -alpha, 1, true, &childCs, 0, state);
+            }
+        }
+        pos.unmakeMove(move, undo);
 
-    RootResult best;
-    for (const RootResult &result : results) {
-        best.nodes += result.nodes;
-        best.aborted = best.aborted || result.aborted;
-        if (result.score > best.score) {
-            best.score = result.score;
-            best.move = result.move;
+        if (state.stopped) {
+            out.aborted = true;
+            break;
+        }
+        if (score > out.score) {
+            out.score = score;
+            out.move = move;
+            if (score > alpha) {
+                alpha = score;
+                if (score >= beta) {
+                    break;
+                }
+            }
         }
     }
-    return best;
+    return out;
 }
 
 constexpr int MaxPvPlies = 16;
 
 std::vector<Rules::Move> extractPrincipalVariation(const FastBoard &rootBoard,
                                                    FastMove firstMove,
-                                                   TtEntry *table,
+                                                   TtBucket *table,
                                                    quint64 tableMask) {
     std::vector<Rules::Move> line;
     if (firstMove == NoFastMove) {
@@ -972,26 +1727,81 @@ std::vector<Rules::Move> extractPrincipalVariation(const FastBoard &rootBoard,
         FastMove move = NoFastMove;
         bool hasMove = false;
         int value = 0;
+        int staticEval = TtNoEval;
+        bool ttPv = false;
+        int hitFlag = TtEmpty;
+        int hitValue = 0;
         probeTable(state, position.hash, ply, 0, -SearchInfinity,
-                   SearchInfinity, move, hasMove, value);
+                   SearchInfinity, position.halfmoveClock, move, hasMove,
+                   value, staticEval, ttPv, hitFlag, hitValue);
         if (!hasMove) {
             break;
         }
-        FastMove legalMoves[MaxMoves];
-        const int count = position.generatePseudoLegalMoves(legalMoves);
-        bool found = false;
-        for (int i = 0; i < count; ++i) {
-            if (legalMoves[i] == move) {
-                found = true;
-                break;
-            }
-        }
-        if (!found || !position.makeMove(move, undo)) {
+        if (!position.isPseudoLegalMove(move) ||
+            !position.isLegalMove(move, position.computeCheckState())) {
             break;
         }
+        position.makeMoveUnchecked(move, undo, false);
         line.push_back(toRulesMove(move));
     }
     return line;
+}
+
+std::vector<quint64> collectPreRootRepetitionKeys(const Rules &rules) {
+    std::vector<quint64> keys;
+    const auto &hist = rules.repetitionHistory();
+    if (hist.size() <= 1 || rules.halfmoveClock() <= 0) {
+        return keys;
+    }
+    const int avail = static_cast<int>(hist.size()) - 1;
+    const int count = std::min({avail, rules.halfmoveClock(), MaxGameRepHistory});
+    keys.reserve(static_cast<std::size_t>(count));
+    for (int i = avail - count; i < avail; ++i) {
+        keys.push_back(hist[static_cast<std::size_t>(i)]);
+    }
+    return keys;
+}
+
+int legacyMoveOrderingScore(const FastBoard &pos, FastMove move,
+                            FastMove tableMove, FastMove killer0,
+                            FastMove killer1) {
+    if (tableMove != NoFastMove && move == tableMove) {
+        return 2'000'000;
+    }
+    const int from = moveFrom(move);
+    const int to = moveTo(move);
+    const uint8_t fromByte = pos.board[from];
+    const uint8_t toByte = pos.board[to];
+    const FastPiece fromPt = pieceByteType(fromByte);
+    const FastPiece toPt = pieceByteType(toByte);
+    const FastPiece promo = movePromo(move);
+    const bool isEp = toByte == 0 && fromPt == Pawn && (from & 7) != (to & 7);
+    const bool isCapture = toByte != 0 || isEp;
+
+    if (isCapture) {
+        const int targetVal =
+            toByte != 0 ? orderingPieceValue(toPt) : orderingPieceValue(Pawn);
+        const int fromVal = fromByte != 0 ? orderingPieceValue(fromPt) : 0;
+        const int promoBonus = promo != NoPiece ? orderingPieceValue(promo) : 0;
+        if (targetVal >= fromVal) {
+            return 1'000'000 + 10 * targetVal - fromVal + promoBonus;
+        }
+        const int see = seeValueFast(pos, move);
+        if (see >= 0) {
+            return 1'000'000 + 10 * targetVal - fromVal + promoBonus;
+        }
+        return -100'000 + see;
+    }
+    if (promo != NoPiece) {
+        return 900'000 + orderingPieceValue(promo);
+    }
+    if (move == killer0) {
+        return 800'000;
+    }
+    if (move == killer1) {
+        return 799'000;
+    }
+    return 0;
 }
 
 } // namespace
@@ -1007,23 +1817,21 @@ int moveOrderingScore(const Rules &rules, const Rules::Move &move,
                       const Rules::Move &killer0,
                       const Rules::Move &killer1) {
     const FastBoard pos = FastBoard::fromRules(rules);
-    SearchState state;
-    state.killers[0][0] = toFastMove(killer0);
-    state.killers[0][1] = toFastMove(killer1);
-    const FastMove fastTableMove = toFastMove(tableMove);
-    return computeMoveOrdering(pos, toFastMove(move), state, 0, fastTableMove,
-                               fastTableMove != NoFastMove)
-        .score;
+    return legacyMoveOrderingScore(pos, toFastMove(move),
+                                   toFastMove(tableMove), toFastMove(killer0),
+                                   toFastMove(killer1));
 }
 
 void storeTransposition(quint64 key, int depth, int score, int flag,
                         const Rules::Move &move) {
     TranspositionTable &table = TranspositionTable::instance();
-    table.ensureSize(15);
+    table.ensureForDepth(4);
     SearchState state;
-    state.table = table.data();
-    state.tableMask = table.mask();
-    storeTable(state, key, depth, score, flag, toFastMove(move));
+    state.table = table.buckets();
+    state.tableMask = table.bucketMask();
+    state.ttGen = table.generation();
+    storeTable(state, key, depth, score, TtNoEval, flag, false,
+               toFastMove(move));
 }
 
 void storeTornTransposition(quint64 key, int depth, int score, int flag,
@@ -1031,29 +1839,35 @@ void storeTornTransposition(quint64 key, int depth, int score, int flag,
                             int otherScore, int otherFlag,
                             const Rules::Move &otherMove) {
     TranspositionTable &table = TranspositionTable::instance();
-    table.ensureSize(15);
+    table.ensureForDepth(4);
     const quint64 keyData =
-        packEntry(score, depth, flag, toFastMove(move));
+        packEntry(score, TtNoEval, depth, flag, false, table.generation(),
+                  toFastMove(move));
     const quint64 otherData =
-        packEntry(otherScore, otherDepth, otherFlag, toFastMove(otherMove));
-    TtEntry &entry = table.data()[key & table.mask()];
-    entry.keyWord.store(key ^ keyData, std::memory_order_relaxed);
-    entry.data.store(otherData, std::memory_order_relaxed);
+        packEntry(otherScore, TtNoEval, otherDepth, otherFlag, false,
+                  table.generation(), toFastMove(otherMove));
+    TtBucket &bucket = table.buckets()[key & table.bucketMask()];
+    bucket.entries[0].keyWord.store(key ^ keyData, std::memory_order_relaxed);
+    bucket.entries[0].data.store(otherData, std::memory_order_relaxed);
 }
 
 bool probeTranspositionMove(quint64 key, Rules::Move &outMove) {
     TranspositionTable &table = TranspositionTable::instance();
-    if (table.data() == nullptr) {
+    if (table.buckets() == nullptr) {
         return false;
     }
     SearchState state;
-    state.table = table.data();
-    state.tableMask = table.mask();
+    state.table = table.buckets();
+    state.tableMask = table.bucketMask();
     bool hasBestMove = false;
     int value = 0;
+    int staticEval = TtNoEval;
+    bool ttPv = false;
+    int hitFlag = TtEmpty;
+    int hitValue = 0;
     FastMove bestMove = NoFastMove;
-    probeTable(state, key, 0, 0, -SearchInfinity, SearchInfinity, bestMove,
-               hasBestMove, value);
+    probeTable(state, key, 0, 0, -SearchInfinity, SearchInfinity, 0, bestMove,
+               hasBestMove, value, staticEval, ttPv, hitFlag, hitValue);
     if (hasBestMove) {
         outMove = toRulesMove(bestMove);
         return true;
@@ -1062,8 +1876,8 @@ bool probeTranspositionMove(quint64 key, Rules::Move &outMove) {
 }
 
 void clearCaches() {
+    g_cacheClearEpoch.fetch_add(1, std::memory_order_relaxed);
     TranspositionTable::instance().clear();
-    EvalCache::instance().clear();
     clearPawnCache();
 }
 
@@ -1071,6 +1885,14 @@ void clearCaches() {
 
 void HeuristicEval::clearSearchCache() {
     HeuristicSearch::clearCaches();
+}
+
+void HeuristicEval::setTranspositionTableMegabytes(int megabytes) {
+    TranspositionTable::instance().resizeMegabytes(megabytes);
+}
+
+int HeuristicEval::transpositionTableMegabytes() {
+    return g_ttMegabytes.load(std::memory_order_relaxed);
 }
 
 void HeuristicEval::setSearchThreads(int threads) {
@@ -1091,52 +1913,385 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                                                   int quiescenceDepth,
                                                   const SearchLimits &limits) {
     SearchResult result;
+    const auto searchStart = std::chrono::steady_clock::now();
 
-    const FastBoard rootBoard = FastBoard::fromRules(rules);
+    FastBoard rootBoard = FastBoard::fromRules(rules);
     const FastColor side = static_cast<FastColor>(rootBoard.sideToMove);
     depth = std::clamp(depth, 0, MaxSearchPly);
     quiescenceDepth = std::clamp(quiescenceDepth, 0, MaxSearchPly);
 
-    FastMove moves[MaxMoves];
-    const int moveCount = rootBoard.generatePseudoLegalMoves(moves);
-    if (moveCount == 0 || !rootBoard.hasAnyLegalMove()) {
-        if (rootBoard.isInCheck(side)) {
+    if (rules.isInsufficientMaterial() || rules.isFiftyMoveRule() ||
+        rules.isThreefoldRepetition()) {
+        return result;
+    }
+
+    const CheckState rootCs = rootBoard.computeCheckState();
+    FastMove pseudoMoves[MaxMoves];
+    const int pseudoCount = rootBoard.generatePseudoLegalMoves(pseudoMoves);
+    FastMove legalMoves[MaxMoves];
+    int moveScores[MaxMoves];
+    int moveCount = 0;
+    for (int i = 0; i < pseudoCount; ++i) {
+        if (rootBoard.isLegalMove(pseudoMoves[i], rootCs)) {
+            legalMoves[moveCount] = pseudoMoves[i];
+            moveScores[moveCount] = legacyMoveOrderingScore(
+                rootBoard, pseudoMoves[i], NoFastMove, NoFastMove, NoFastMove);
+            ++moveCount;
+        }
+    }
+
+    if (moveCount == 0) {
+        if (rootCs.checkers != 0) {
             result.centipawns = side == White ? -MateScore : MateScore;
             result.mateIn = 0;
         }
         return result;
     }
-    if (rules.isInsufficientMaterial()) {
-        return result;
-    }
-    if (rules.isFiftyMoveRule() || rules.isThreefoldRepetition()) {
-        return result;
+
+    for (int i = 0; i < moveCount; ++i) {
+        int bestIdx = i;
+        for (int j = i + 1; j < moveCount; ++j) {
+            if (moveScores[j] > moveScores[bestIdx]) {
+                bestIdx = j;
+            }
+        }
+        std::swap(legalMoves[i], legalMoves[bestIdx]);
+        std::swap(moveScores[i], moveScores[bestIdx]);
     }
 
-    SearchState orderingState;
-    int scores[MaxMoves];
-    for (int i = 0; i < moveCount; ++i) {
-        scores[i] = computeMoveOrdering(rootBoard, moves[i], orderingState, 0,
-                                        NoFastMove, false)
-                        .score;
-    }
-    for (int i = 0; i < moveCount; ++i) {
-        selectNextMove(moves, scores, i, moveCount);
-    }
+    const std::vector<quint64> preRootKeys = collectPreRootRepetitionKeys(rules);
+    const std::shared_ptr<const Nnue::Network> activeNnue =
+        Nnue::activeNetwork();
+    const uint64_t clearEpoch =
+        g_cacheClearEpoch.load(std::memory_order_relaxed);
 
-    TtEntry *table = nullptr;
+    TtBucket *table = nullptr;
     quint64 tableMask = 0;
-    if (depth >= 3) {
-        const int bits = depth >= 5 ? 18 : (depth >= 4 ? 16 : 15);
+    uint8_t ttGen = 0;
+    if (depth >= 2) {
         TranspositionTable &shared = TranspositionTable::instance();
-        shared.ensureSize(bits);
-        table = shared.data();
-        tableMask = shared.mask();
+        shared.ensureForDepth(depth);
+        shared.newSearch();
+        table = shared.buckets();
+        tableMask = shared.bucketMask();
+        ttGen = shared.generation();
     }
 
     std::atomic<bool> limitReached{false};
     SearchControl controlStorage;
-    const SearchControl *control = nullptr;
+    SearchControl *control = nullptr;
+    if (limits.maxNodes > 0 || limits.maxMilliseconds > 0 ||
+        limits.shouldStop) {
+        controlStorage.limits = &limits;
+        controlStorage.limitReached = &limitReached;
+        if (limits.maxMilliseconds > 0) {
+            controlStorage.hasDeadline = true;
+            controlStorage.deadline =
+                searchStart + std::chrono::milliseconds(limits.maxMilliseconds);
+        }
+        control = &controlStorage;
+    }
+
+    // Depth-0 (quiescence-only) fast path.
+    if (depth == 0) {
+        SearchState state;
+        initSearchState(state, rootBoard, preRootKeys, 0, table, tableMask,
+                        ttGen, control, activeNnue.get(), clearEpoch);
+        const int best =
+            quiescence(rootBoard, quiescenceDepth, -SearchInfinity,
+                       SearchInfinity, 0, true, &rootCs, state);
+        result.nodes = state.nodes;
+        result.aborted = state.stopped;
+        if (state.stopped) {
+            return result;
+        }
+        result.centipawns =
+            std::clamp(signFor(side) * best, -MaxEvalScore, MaxEvalScore);
+        return result;
+    }
+
+    const int workers =
+        (limits.singleThreaded || depth < 4)
+            ? 1
+            : std::min(rootWorkerLimit(), std::min(moveCount, 16));
+
+    // Launch Lazy SMP helper threads if running multi-threaded.
+    std::atomic<bool> smpStop{false};
+    std::atomic<int> helperNodes{0};
+    SearchControl smpControl;
+    SearchControl *helperControl = control;
+    if (workers > 1) {
+        smpControl.limits = limits.shouldStop || limits.maxNodes > 0 ||
+                                    limits.maxMilliseconds > 0
+                                ? &limits
+                                : nullptr;
+        smpControl.limitReached = &smpStop;
+        smpControl.hasDeadline = control != nullptr && control->hasDeadline;
+        if (control != nullptr) {
+            smpControl.deadline = control->deadline;
+        }
+        helperControl = &smpControl;
+    }
+
+    auto runMainSearch = [&](bool withHelpers) -> std::pair<int, FastMove> {
+        SearchState mainState;
+        initSearchState(mainState, rootBoard, preRootKeys, depth, table,
+                        tableMask, ttGen,
+                        withHelpers ? &smpControl : control,
+                        activeNnue.get(), clearEpoch);
+
+        int best = 0;
+        FastMove bestMove = NoFastMove;
+        bool completedAny = false;
+        int stableCount = 0;
+        int prevBestScore = 0;
+        FastMove prevBestMove = NoFastMove;
+        constexpr int InitialAspirationDelta = 40;
+
+        for (int iteration = 1; iteration <= depth; ++iteration) {
+            int alpha = -SearchInfinity;
+            int beta = SearchInfinity;
+            int delta = InitialAspirationDelta;
+            if (iteration >= 4 && std::abs(best) < MateThreshold) {
+                alpha = std::max(-SearchInfinity, best - delta);
+                beta = std::min(SearchInfinity, best + delta);
+            }
+
+            RootIterationResult rootRes;
+            while (true) {
+                if (bestMove != NoFastMove) {
+                    for (int i = 0; i < moveCount; ++i) {
+                        if (legalMoves[i] == bestMove) {
+                            std::swap(legalMoves[0], legalMoves[i]);
+                            break;
+                        }
+                    }
+                }
+                rootRes = searchRootIteration(rootBoard, legalMoves, moveCount,
+                                              iteration, quiescenceDepth, alpha,
+                                              beta, mainState);
+                if (rootRes.aborted) {
+                    result.aborted = true;
+                    break;
+                }
+                if (rootRes.score <= alpha && alpha > -SearchInfinity) {
+                    beta = (alpha + beta) / 2;
+                    alpha = std::max(rootRes.score - delta, -SearchInfinity);
+                    delta += delta / 2 + 1;
+                    if (delta >= 500) {
+                        alpha = -SearchInfinity;
+                        beta = SearchInfinity;
+                    }
+                    continue;
+                }
+                if (rootRes.score >= beta && beta < SearchInfinity) {
+                    beta = std::min(rootRes.score + delta, SearchInfinity);
+                    delta += delta / 2 + 1;
+                    if (delta >= 500) {
+                        alpha = -SearchInfinity;
+                        beta = SearchInfinity;
+                    }
+                    continue;
+                }
+                break;
+            }
+
+            if (result.aborted) {
+                break;
+            }
+
+            const int scoreDrop =
+                completedAny ? (prevBestScore - rootRes.score) : 0;
+            best = rootRes.score;
+            bestMove = rootRes.move;
+            completedAny = true;
+            result.depth = iteration;
+
+            if (table != nullptr) {
+                storeTable(mainState, rootBoard.hash, iteration,
+                           valueToTable(best, 0), TtNoEval, TtExact, true,
+                           bestMove);
+            }
+
+            if (bestMove == prevBestMove) {
+                ++stableCount;
+            } else {
+                stableCount = 0;
+            }
+
+            if (limits.softMilliseconds > 0) {
+                if (moveCount == 1) {
+                    break;
+                }
+                const double elapsedMs =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - searchStart)
+                        .count();
+                double factor = 1.0;
+                if (iteration >= 5 && stableCount >= 4 &&
+                    std::abs(scoreDrop) < 15) {
+                    factor = 0.65;
+                } else if (iteration >= 4 && bestMove != prevBestMove) {
+                    factor = 1.35;
+                }
+                if (scoreDrop >= 70) {
+                    factor = std::max(factor, 1.60);
+                } else if (scoreDrop >= 30) {
+                    factor = std::max(factor, 1.30);
+                }
+                const double softBound =
+                    limits.maxMilliseconds > 0
+                        ? std::min<double>(limits.maxMilliseconds,
+                                           limits.softMilliseconds * factor)
+                        : (limits.softMilliseconds * factor);
+                if (elapsedMs >= softBound) {
+                    break;
+                }
+            }
+
+            prevBestScore = best;
+            prevBestMove = bestMove;
+        }
+
+        result.nodes += mainState.nodes;
+        if (withHelpers) {
+            smpStop.store(true, std::memory_order_relaxed);
+        }
+        return {completedAny ? best : 0, completedAny ? bestMove : NoFastMove};
+    };
+
+    int finalBest = 0;
+    FastMove finalMove = NoFastMove;
+
+    if (workers <= 1) {
+        const auto [b, m] = runMainSearch(false);
+        finalBest = b;
+        finalMove = m;
+    } else {
+        SearchPool::instance().run(workers, [&](int workerId) {
+            if (workerId == 0) {
+                const auto [b, m] = runMainSearch(true);
+                finalBest = b;
+                finalMove = m;
+                return;
+            }
+
+            FastBoard helperBoard = rootBoard;
+            FastMove helperMoves[MaxMoves];
+            std::memcpy(helperMoves, legalMoves,
+                        sizeof(FastMove) * static_cast<std::size_t>(moveCount));
+            if (moveCount > 1) {
+                std::rotate(helperMoves,
+                            helperMoves + (workerId % moveCount),
+                            helperMoves + moveCount);
+            }
+
+            SearchState hState;
+            initSearchState(hState, helperBoard, preRootKeys, depth, table,
+                            tableMask, ttGen, helperControl, activeNnue.get(),
+                            clearEpoch);
+
+            int hBest = 0;
+            const int startIter = 1 + (workerId & 1);
+            for (int iter = startIter; iter <= depth; ++iter) {
+                if (smpStop.load(std::memory_order_relaxed)) {
+                    break;
+                }
+                int alpha = -SearchInfinity;
+                int beta = SearchInfinity;
+                if (iter >= 4 && std::abs(hBest) < MateThreshold) {
+                    alpha = hBest - 50;
+                    beta = hBest + 50;
+                }
+                RootIterationResult res = searchRootIteration(
+                    helperBoard, helperMoves, moveCount, iter, quiescenceDepth,
+                    alpha, beta, hState);
+                if (res.aborted) {
+                    break;
+                }
+                if (res.score <= alpha || res.score >= beta) {
+                    res = searchRootIteration(
+                        helperBoard, helperMoves, moveCount, iter,
+                        quiescenceDepth, -SearchInfinity, SearchInfinity,
+                        hState);
+                    if (res.aborted) {
+                        break;
+                    }
+                }
+                hBest = res.score;
+                if (res.move != NoFastMove) {
+                    for (int i = 0; i < moveCount; ++i) {
+                        if (helperMoves[i] == res.move) {
+                            std::swap(helperMoves[0], helperMoves[i]);
+                            break;
+                        }
+                    }
+                }
+            }
+            helperNodes.fetch_add(hState.nodes, std::memory_order_relaxed);
+        });
+        result.nodes += helperNodes.load(std::memory_order_relaxed);
+    }
+
+    if (result.depth == 0) {
+        return result;
+    }
+
+    if (finalBest >= MateThreshold) {
+        const int pliesToMate = MateScore - finalBest;
+        const int mateMoves = (pliesToMate + 1) / 2;
+        result.mateIn = signFor(side) > 0 ? mateMoves : -mateMoves;
+        result.centipawns = side == White ? MateScore : -MateScore;
+    } else if (finalBest <= -MateThreshold) {
+        const int pliesToMate = MateScore + finalBest;
+        const int mateMoves = (pliesToMate + 1) / 2;
+        result.mateIn = signFor(side) > 0 ? -mateMoves : mateMoves;
+        result.centipawns = side == White ? -MateScore : MateScore;
+    } else {
+        const int whiteScore = signFor(side) * finalBest;
+        result.centipawns = std::clamp(whiteScore, -MaxEvalScore, MaxEvalScore);
+    }
+
+    if (finalMove != NoFastMove) {
+        result.bestMove = toRulesMove(finalMove);
+        result.principalVariation =
+            extractPrincipalVariation(rootBoard, finalMove, table, tableMask);
+    }
+    return result;
+}
+
+std::vector<HeuristicEval::ScoredRootMove> HeuristicEval::scoreRootMoves(
+    const Rules &rules, int depth, int quiescenceDepth) {
+    return scoreRootMoves(rules, depth, quiescenceDepth, SearchLimits{});
+}
+
+std::vector<HeuristicEval::ScoredRootMove> HeuristicEval::scoreRootMoves(
+    const Rules &rules, int depth, int quiescenceDepth,
+    const SearchLimits &limits) {
+    std::vector<ScoredRootMove> scored;
+
+    FastBoard rootBoard = FastBoard::fromRules(rules);
+    const FastColor side = static_cast<FastColor>(rootBoard.sideToMove);
+    depth = std::clamp(depth, 1, MaxSearchPly);
+    quiescenceDepth = std::clamp(quiescenceDepth, 0, MaxSearchPly);
+
+    const CheckState rootCs = rootBoard.computeCheckState();
+    FastMove pseudoMoves[MaxMoves];
+    const int pseudoCount = rootBoard.generatePseudoLegalMoves(pseudoMoves);
+
+    const std::vector<quint64> preRootKeys = collectPreRootRepetitionKeys(rules);
+    const std::shared_ptr<const Nnue::Network> activeNnue =
+        Nnue::activeNetwork();
+    const uint64_t clearEpoch =
+        g_cacheClearEpoch.load(std::memory_order_relaxed);
+
+    TranspositionTable &shared = TranspositionTable::instance();
+    shared.ensureForDepth(depth);
+    shared.newSearch();
+
+    std::atomic<bool> limitReached{false};
+    SearchControl controlStorage;
+    SearchControl *control = nullptr;
     if (limits.maxNodes > 0 || limits.maxMilliseconds > 0 ||
         limits.shouldStop) {
         controlStorage.limits = &limits;
@@ -1150,93 +2305,43 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
         control = &controlStorage;
     }
 
-    const std::shared_ptr<const Nnue::Network> activeNnue =
-        Nnue::activeNetwork();
+    SearchState state;
+    initSearchState(state, rootBoard, preRootKeys, depth, shared.buckets(),
+                    shared.bucketMask(), shared.generation(), control,
+                    activeNnue.get(), clearEpoch);
 
-    constexpr int AspirationDelta = 200;
-    int best = 0;
-    bool completed = false;
-    FastMove bestMove = NoFastMove;
-    const int targetDepth = std::max(0, depth);
-    const int firstIteration = targetDepth < 4 ? targetDepth : 1;
-    for (int iteration = firstIteration; iteration <= targetDepth;
-         ++iteration) {
-        int alpha = -SearchInfinity;
-        int beta = SearchInfinity;
-        int delta = AspirationDelta;
-        if (iteration > firstIteration && std::abs(best) < MateThreshold) {
-            alpha = best - delta;
-            beta = best + delta;
+    for (int i = 0; i < pseudoCount; ++i) {
+        const FastMove move = pseudoMoves[i];
+        if (!rootBoard.isLegalMove(move, rootCs)) {
+            continue;
         }
-
-        RootResult rootResult;
-        while (true) {
-            if (bestMove != NoFastMove) {
-                for (int i = 0; i < moveCount; ++i) {
-                    if (moves[i] == bestMove) {
-                        std::swap(moves[0], moves[i]);
-                        break;
-                    }
-                }
-            }
-            if (control != nullptr) {
-                controlStorage.nodesAlreadySearched = result.nodes;
-            }
-            rootResult = parallelRootSearch(
-                rootBoard, moves, moveCount, iteration, quiescenceDepth, alpha,
-                beta, table, tableMask, control, activeNnue.get());
-            result.nodes += rootResult.nodes;
-            if (rootResult.aborted) {
-                result.aborted = true;
-                break;
-            }
-            if (rootResult.score <= alpha) {
-                beta = (alpha + beta) / 2;
-                alpha = std::max(rootResult.score - delta, -SearchInfinity);
-                delta += delta / 4 + 1;
-                continue;
-            }
-            if (rootResult.score >= beta) {
-                beta = std::min(rootResult.score + delta, SearchInfinity);
-                delta += delta / 4 + 1;
-                continue;
-            }
+        if (state.stopped) {
             break;
         }
+        const int to = moveTo(move);
+        const uint8_t movedByte = rootBoard.board[moveFrom(move)];
+        FastUndo undo;
+        rootBoard.makeMoveUnchecked(move, undo,
+                                    /*updatePawnHash=*/state.nnue == nullptr);
+        pushLazyNnueMove(move, undo, side, 0, state);
+        state.prevMovedByte[0] = movedByte;
+        state.prevToSq[0] = static_cast<int8_t>(to);
+        const CheckState childCs = rootBoard.computeCheckState();
 
-        if (result.aborted) {
+        const int score =
+            -negamax(rootBoard, depth - 1, quiescenceDepth, -SearchInfinity,
+                     SearchInfinity, 1, true, &childCs, 0, state);
+        rootBoard.unmakeMove(move, undo);
+
+        if (state.stopped) {
             break;
         }
-
-        best = rootResult.score;
-        bestMove = rootResult.move;
-        completed = true;
-        result.depth = iteration;
+        scored.push_back({toRulesMove(move), score});
     }
 
-    if (!completed) {
-        return result;
-    }
-
-    if (best >= MateThreshold) {
-        const int pliesToMate = MateScore - best;
-        const int mateMoves = (pliesToMate + 1) / 2;
-        result.mateIn = signFor(side) > 0 ? mateMoves : -mateMoves;
-        result.centipawns = side == White ? MateScore : -MateScore;
-    } else if (best <= -MateThreshold) {
-        const int pliesToMate = MateScore + best;
-        const int mateMoves = (pliesToMate + 1) / 2;
-        result.mateIn = signFor(side) > 0 ? -mateMoves : mateMoves;
-        result.centipawns = side == White ? -MateScore : MateScore;
-    } else {
-        const int whiteScore = signFor(side) * best;
-        result.centipawns = std::clamp(whiteScore, -MaxEvalScore, MaxEvalScore);
-    }
-
-    if (bestMove != NoFastMove) {
-        result.bestMove = toRulesMove(bestMove);
-        result.principalVariation =
-            extractPrincipalVariation(rootBoard, bestMove, table, tableMask);
-    }
-    return result;
+    std::sort(scored.begin(), scored.end(),
+              [](const ScoredRootMove &a, const ScoredRootMove &b) {
+                  return a.centipawns > b.centipawns;
+              });
+    return scored;
 }

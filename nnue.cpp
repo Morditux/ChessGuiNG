@@ -18,9 +18,19 @@
 #include <cstring>
 #include <mutex>
 
-#if defined(__AVX2__)
+#if defined(__x86_64__) || defined(_M_X64)
+#define NNUE_X86_64 1
 #include <immintrin.h>
-#elif defined(__ARM_NEON) || defined(__aarch64__)
+#ifdef _MSC_VER
+#include <intrin.h>
+#define NNUE_TARGET_AVX2
+#define NNUE_TARGET_SSE41
+#else
+#define NNUE_TARGET_AVX2 __attribute__((target("avx2")))
+#define NNUE_TARGET_SSE41 __attribute__((target("sse4.1,ssse3")))
+#endif
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define NNUE_ARM64 1
 #include <arm_neon.h>
 #endif
 
@@ -34,6 +44,7 @@ constexpr int OutputScale = 16;
 constexpr int PawnValueInternal = 208;
 constexpr char Leb128Magic[] = "COMPRESSED_LEB128";
 constexpr std::size_t Leb128MagicLen = 17;
+constexpr int MaxFeaturesPerRefresh = 32;
 
 struct ByteReader {
     const std::uint8_t *data = nullptr;
@@ -120,114 +131,948 @@ constexpr int kingBucketForSfSquare(int orientedKingSfSq) {
     return rank * 4 + mirroredFile;
 }
 
-inline void addFeature(std::int16_t *acc, std::int32_t *psqt,
-                       const std::int16_t *weights,
-                       const std::int32_t *psqtWeights) {
-#if defined(__AVX2__)
-    for (int j = 0; j < L1; j += 16) {
-        const __m256i a = _mm256_load_si256(
-            reinterpret_cast<const __m256i *>(acc + j));
-        const __m256i w = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i *>(weights + j));
-        _mm256_store_si256(reinterpret_cast<__m256i *>(acc + j),
-                           _mm256_add_epi16(a, w));
-    }
-    const __m256i p = _mm256_load_si256(reinterpret_cast<const __m256i *>(psqt));
-    const __m256i pw = _mm256_loadu_si256(
-        reinterpret_cast<const __m256i *>(psqtWeights));
-    _mm256_store_si256(reinterpret_cast<__m256i *>(psqt),
-                       _mm256_add_epi32(p, pw));
-#elif defined(__ARM_NEON) || defined(__aarch64__)
-    for (int j = 0; j < L1; j += 8) {
-        int16x8_t a = vld1q_s16(acc + j);
-        int16x8_t w = vld1q_s16(weights + j);
-        vst1q_s16(acc + j, vaddq_s16(a, w));
-    }
-    for (int b = 0; b < PsqtBuckets; b += 4) {
-        int32x4_t p = vld1q_s32(psqt + b);
-        int32x4_t pw = vld1q_s32(psqtWeights + b);
-        vst1q_s32(psqt + b, vaddq_s32(p, pw));
-    }
-#else
+// ---------------------------------------------------------------------------
+// Scalar reference kernels (used on unsupported CPUs and as fallback).
+// ---------------------------------------------------------------------------
+
+void applyDeltaScalar(const std::int16_t *srcVal, const std::int32_t *srcPsqt,
+                      std::int16_t *dstVal, std::int32_t *dstPsqt,
+                      const std::int16_t *const *subW,
+                      const std::int32_t *const *subP, int subCount,
+                      const std::int16_t *const *addW,
+                      const std::int32_t *const *addP, int addCount) {
     for (int j = 0; j < L1; ++j) {
-        acc[j] = static_cast<std::int16_t>(acc[j] + weights[j]);
+        int v = srcVal[j];
+        for (int s = 0; s < subCount; ++s) {
+            v -= subW[s][j];
+        }
+        for (int a = 0; a < addCount; ++a) {
+            v += addW[a][j];
+        }
+        dstVal[j] = static_cast<std::int16_t>(v);
     }
     for (int b = 0; b < PsqtBuckets; ++b) {
-        psqt[b] += psqtWeights[b];
+        std::int32_t p = srcPsqt[b];
+        for (int s = 0; s < subCount; ++s) {
+            p -= subP[s][b];
+        }
+        for (int a = 0; a < addCount; ++a) {
+            p += addP[a][b];
+        }
+        dstPsqt[b] = p;
     }
-#endif
 }
 
-inline void subFeature(std::int16_t *acc, std::int32_t *psqt,
-                       const std::int16_t *weights,
-                       const std::int32_t *psqtWeights) {
-#if defined(__AVX2__)
-    for (int j = 0; j < L1; j += 16) {
-        const __m256i a = _mm256_load_si256(
-            reinterpret_cast<const __m256i *>(acc + j));
-        const __m256i w = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i *>(weights + j));
-        _mm256_store_si256(reinterpret_cast<__m256i *>(acc + j),
-                           _mm256_sub_epi16(a, w));
+void accumulateFeaturesScalar(const std::int16_t *baseVal,
+                              std::int16_t *dstVal, std::int32_t *dstPsqt,
+                              const std::int16_t *const *addW,
+                              const std::int32_t *const *addP, int addCount) {
+    if (baseVal != dstVal) {
+        std::memcpy(dstVal, baseVal, sizeof(std::int16_t) * L1);
     }
-    const __m256i p = _mm256_load_si256(reinterpret_cast<const __m256i *>(psqt));
-    const __m256i pw = _mm256_loadu_si256(
-        reinterpret_cast<const __m256i *>(psqtWeights));
-    _mm256_store_si256(reinterpret_cast<__m256i *>(psqt),
-                       _mm256_sub_epi32(p, pw));
-#elif defined(__ARM_NEON) || defined(__aarch64__)
-    for (int j = 0; j < L1; j += 8) {
-        int16x8_t a = vld1q_s16(acc + j);
-        int16x8_t w = vld1q_s16(weights + j);
-        vst1q_s16(acc + j, vsubq_s16(a, w));
+    std::memset(dstPsqt, 0, sizeof(std::int32_t) * PsqtBuckets);
+    for (int a = 0; a < addCount; ++a) {
+        const std::int16_t *w = addW[a];
+        const std::int32_t *p = addP[a];
+        for (int j = 0; j < L1; ++j) {
+            dstVal[j] = static_cast<std::int16_t>(dstVal[j] + w[j]);
+        }
+        for (int b = 0; b < PsqtBuckets; ++b) {
+            dstPsqt[b] += p[b];
+        }
     }
-    for (int b = 0; b < PsqtBuckets; b += 4) {
-        int32x4_t p = vld1q_s32(psqt + b);
-        int32x4_t pw = vld1q_s32(psqtWeights + b);
-        vst1q_s32(psqt + b, vsubq_s32(p, pw));
-    }
-#else
-    for (int j = 0; j < L1; ++j) {
-        acc[j] = static_cast<std::int16_t>(acc[j] - weights[j]);
-    }
-    for (int b = 0; b < PsqtBuckets; ++b) {
-        psqt[b] -= psqtWeights[b];
-    }
-#endif
 }
 
-inline std::int32_t dotProductU8I8(const std::uint8_t *a, const std::int8_t *b,
-                                   int length) {
-#if defined(__AVX2__)
-    __m256i sum = _mm256_setzero_si256();
+std::int32_t forwardNetworkScalar(const std::int16_t *stmVal,
+                                  const std::int16_t *oppVal,
+                                  const std::int32_t *fc0Bias,
+                                  const std::int8_t *fc0WeightCol,
+                                  const std::int32_t *fc1Bias,
+                                  const std::int8_t *fc1WeightCol,
+                                  std::int32_t fc2Bias,
+                                  const std::int8_t *fc2Weight) {
+    alignas(64) std::array<std::uint8_t, L1> transformed{};
+    const std::int16_t *sources[2] = {stmVal, oppVal};
+    for (int p = 0; p < 2; ++p) {
+        const std::int16_t *src = sources[p];
+        std::uint8_t *dst = transformed.data() + p * L1Half;
+        for (int j = 0; j < L1Half; ++j) {
+            const int s0 = std::clamp<int>(src[j], 0, 127);
+            const int s1 = std::clamp<int>(src[j + L1Half], 0, 127);
+            dst[j] = static_cast<std::uint8_t>((s0 * s1) >> 7);
+        }
+    }
+
+    alignas(64) std::array<std::int32_t, L2Padded> fc0Out{};
+    std::memcpy(fc0Out.data(), fc0Bias, sizeof(std::int32_t) * L2Padded);
+
+    constexpr int NumBlocks0 = L1 / 4;
+    for (int b = 0; b < NumBlocks0; ++b) {
+        const std::uint8_t x0 = transformed[4 * b + 0];
+        const std::uint8_t x1 = transformed[4 * b + 1];
+        const std::uint8_t x2 = transformed[4 * b + 2];
+        const std::uint8_t x3 = transformed[4 * b + 3];
+        if ((x0 | x1 | x2 | x3) == 0) {
+            continue;
+        }
+        const std::int8_t *col = fc0WeightCol + b * (L2Padded * 4);
+        for (int n = 0; n < L2Padded; ++n) {
+            const std::int8_t *wn = col + n * 4;
+            fc0Out[n] += static_cast<std::int32_t>(x0) * wn[0] +
+                         static_cast<std::int32_t>(x1) * wn[1] +
+                         static_cast<std::int32_t>(x2) * wn[2] +
+                         static_cast<std::int32_t>(x3) * wn[3];
+        }
+    }
+
+    const std::int32_t fwdOut =
+        static_cast<std::int32_t>((static_cast<std::int64_t>(fc0Out[L2]) *
+                                   (600 * OutputScale)) /
+                                  (127 * (1 << WeightScaleBits)));
+
+    alignas(64) std::array<std::uint8_t, L2Input> ac1{};
+    for (int i = 0; i < L2; ++i) {
+        const std::int64_t x = fc0Out[i];
+        const std::int64_t sqr = (x * x) >> (2 * WeightScaleBits + 7);
+        ac1[i] = static_cast<std::uint8_t>(std::clamp<std::int64_t>(sqr, 0, 127));
+        ac1[L2 + i] = static_cast<std::uint8_t>(
+            std::clamp<std::int32_t>(fc0Out[i] >> WeightScaleBits, 0, 127));
+    }
+    ac1[30] = 0;
+    ac1[31] = 0;
+
+    alignas(64) std::array<std::int32_t, L3> fc1Out{};
+    std::memcpy(fc1Out.data(), fc1Bias, sizeof(std::int32_t) * L3);
+    constexpr int NumBlocks1 = L2Input / 4;
+    for (int b = 0; b < NumBlocks1; ++b) {
+        const std::uint8_t x0 = ac1[4 * b + 0];
+        const std::uint8_t x1 = ac1[4 * b + 1];
+        const std::uint8_t x2 = ac1[4 * b + 2];
+        const std::uint8_t x3 = ac1[4 * b + 3];
+        if ((x0 | x1 | x2 | x3) == 0) {
+            continue;
+        }
+        const std::int8_t *col = fc1WeightCol + b * (L3 * 4);
+        for (int n = 0; n < L3; ++n) {
+            const std::int8_t *wn = col + n * 4;
+            fc1Out[n] += static_cast<std::int32_t>(x0) * wn[0] +
+                         static_cast<std::int32_t>(x1) * wn[1] +
+                         static_cast<std::int32_t>(x2) * wn[2] +
+                         static_cast<std::int32_t>(x3) * wn[3];
+        }
+    }
+
+    alignas(64) std::array<std::uint8_t, L3> ac2{};
+    for (int i = 0; i < L3; ++i) {
+        ac2[i] = static_cast<std::uint8_t>(
+            std::clamp<std::int32_t>(fc1Out[i] >> WeightScaleBits, 0, 127));
+    }
+
+    std::int32_t fc2Out = fc2Bias;
+    for (int i = 0; i < L3; ++i) {
+        fc2Out += static_cast<std::int32_t>(ac2[i]) * fc2Weight[i];
+    }
+    return (fc2Out + fwdOut) / OutputScale;
+}
+
+#if defined(NNUE_X86_64)
+
+// ---------------------------------------------------------------------------
+// x86_64 AVX2 kernels (target("avx2") — must NOT be inline into baseline).
+// ---------------------------------------------------------------------------
+
+NNUE_TARGET_AVX2 void applyDeltaAvx2(
+    const std::int16_t *srcVal, const std::int32_t *srcPsqt,
+    std::int16_t *dstVal, std::int32_t *dstPsqt,
+    const std::int16_t *const *subW, const std::int32_t *const *subP, int subCount,
+    const std::int16_t *const *addW, const std::int32_t *const *addP, int addCount) {
+    if (subCount <= 2 && addCount <= 2) {
+        for (int j = 0; j < L1; j += 64) {
+            __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(srcVal + j));
+            __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(srcVal + j + 16));
+            __m256i v2 = _mm256_load_si256(reinterpret_cast<const __m256i *>(srcVal + j + 32));
+            __m256i v3 = _mm256_load_si256(reinterpret_cast<const __m256i *>(srcVal + j + 48));
+            for (int s = 0; s < subCount; ++s) {
+                const std::int16_t *w = subW[s] + j;
+                v0 = _mm256_sub_epi16(v0, _mm256_load_si256(reinterpret_cast<const __m256i *>(w)));
+                v1 = _mm256_sub_epi16(v1, _mm256_load_si256(reinterpret_cast<const __m256i *>(w + 16)));
+                v2 = _mm256_sub_epi16(v2, _mm256_load_si256(reinterpret_cast<const __m256i *>(w + 32)));
+                v3 = _mm256_sub_epi16(v3, _mm256_load_si256(reinterpret_cast<const __m256i *>(w + 48)));
+            }
+            for (int a = 0; a < addCount; ++a) {
+                const std::int16_t *w = addW[a] + j;
+                v0 = _mm256_add_epi16(v0, _mm256_load_si256(reinterpret_cast<const __m256i *>(w)));
+                v1 = _mm256_add_epi16(v1, _mm256_load_si256(reinterpret_cast<const __m256i *>(w + 16)));
+                v2 = _mm256_add_epi16(v2, _mm256_load_si256(reinterpret_cast<const __m256i *>(w + 32)));
+                v3 = _mm256_add_epi16(v3, _mm256_load_si256(reinterpret_cast<const __m256i *>(w + 48)));
+            }
+            _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j), v0);
+            _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j + 16), v1);
+            _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j + 32), v2);
+            _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j + 48), v3);
+        }
+    } else {
+        if (srcVal != dstVal) {
+            std::memcpy(dstVal, srcVal, sizeof(std::int16_t) * L1);
+        }
+        for (int offset = 0; offset < subCount; offset += 4) {
+            const int tk = std::min(subCount - offset, 4);
+            for (int j = 0; j < L1; j += 64) {
+                __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(dstVal + j));
+                __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(dstVal + j + 16));
+                __m256i v2 = _mm256_load_si256(reinterpret_cast<const __m256i *>(dstVal + j + 32));
+                __m256i v3 = _mm256_load_si256(reinterpret_cast<const __m256i *>(dstVal + j + 48));
+                for (int k = 0; k < tk; ++k) {
+                    const std::int16_t *w = subW[offset + k] + j;
+                    v0 = _mm256_sub_epi16(v0, _mm256_load_si256(reinterpret_cast<const __m256i *>(w)));
+                    v1 = _mm256_sub_epi16(v1, _mm256_load_si256(reinterpret_cast<const __m256i *>(w + 16)));
+                    v2 = _mm256_sub_epi16(v2, _mm256_load_si256(reinterpret_cast<const __m256i *>(w + 32)));
+                    v3 = _mm256_sub_epi16(v3, _mm256_load_si256(reinterpret_cast<const __m256i *>(w + 48)));
+                }
+                _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j), v0);
+                _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j + 16), v1);
+                _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j + 32), v2);
+                _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j + 48), v3);
+            }
+        }
+        for (int offset = 0; offset < addCount; offset += 4) {
+            const int tk = std::min(addCount - offset, 4);
+            for (int j = 0; j < L1; j += 64) {
+                __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(dstVal + j));
+                __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(dstVal + j + 16));
+                __m256i v2 = _mm256_load_si256(reinterpret_cast<const __m256i *>(dstVal + j + 32));
+                __m256i v3 = _mm256_load_si256(reinterpret_cast<const __m256i *>(dstVal + j + 48));
+                for (int k = 0; k < tk; ++k) {
+                    const std::int16_t *w = addW[offset + k] + j;
+                    v0 = _mm256_add_epi16(v0, _mm256_load_si256(reinterpret_cast<const __m256i *>(w)));
+                    v1 = _mm256_add_epi16(v1, _mm256_load_si256(reinterpret_cast<const __m256i *>(w + 16)));
+                    v2 = _mm256_add_epi16(v2, _mm256_load_si256(reinterpret_cast<const __m256i *>(w + 32)));
+                    v3 = _mm256_add_epi16(v3, _mm256_load_si256(reinterpret_cast<const __m256i *>(w + 48)));
+                }
+                _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j), v0);
+                _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j + 16), v1);
+                _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j + 32), v2);
+                _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j + 48), v3);
+            }
+        }
+    }
+
+    __m256i p = _mm256_load_si256(reinterpret_cast<const __m256i *>(srcPsqt));
+    for (int s = 0; s < subCount; ++s) {
+        p = _mm256_sub_epi32(
+            p, _mm256_load_si256(reinterpret_cast<const __m256i *>(subP[s])));
+    }
+    for (int a = 0; a < addCount; ++a) {
+        p = _mm256_add_epi32(
+            p, _mm256_load_si256(reinterpret_cast<const __m256i *>(addP[a])));
+    }
+    _mm256_store_si256(reinterpret_cast<__m256i *>(dstPsqt), p);
+}
+
+NNUE_TARGET_AVX2 void accumulateFeaturesAvx2(
+    const std::int16_t *baseVal, std::int16_t *dstVal, std::int32_t *dstPsqt,
+    const std::int16_t *const *addW, const std::int32_t *const *addP, int addCount) {
+    if (addCount == 0) {
+        if (baseVal != dstVal) {
+            std::memcpy(dstVal, baseVal, sizeof(std::int16_t) * L1);
+        }
+        _mm256_store_si256(reinterpret_cast<__m256i *>(dstPsqt), _mm256_setzero_si256());
+        return;
+    }
+
+    const int t0 = std::min(addCount, 4);
+    for (int j = 0; j < L1; j += 64) {
+        __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(baseVal + j));
+        __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(baseVal + j + 16));
+        __m256i v2 = _mm256_load_si256(reinterpret_cast<const __m256i *>(baseVal + j + 32));
+        __m256i v3 = _mm256_load_si256(reinterpret_cast<const __m256i *>(baseVal + j + 48));
+        for (int k = 0; k < t0; ++k) {
+            const std::int16_t *w = addW[k] + j;
+            v0 = _mm256_add_epi16(v0, _mm256_load_si256(reinterpret_cast<const __m256i *>(w)));
+            v1 = _mm256_add_epi16(v1, _mm256_load_si256(reinterpret_cast<const __m256i *>(w + 16)));
+            v2 = _mm256_add_epi16(v2, _mm256_load_si256(reinterpret_cast<const __m256i *>(w + 32)));
+            v3 = _mm256_add_epi16(v3, _mm256_load_si256(reinterpret_cast<const __m256i *>(w + 48)));
+        }
+        _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j), v0);
+        _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j + 16), v1);
+        _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j + 32), v2);
+        _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j + 48), v3);
+    }
+
+    for (int offset = 4; offset < addCount; offset += 4) {
+        const int tk = std::min(addCount - offset, 4);
+        for (int j = 0; j < L1; j += 64) {
+            __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(dstVal + j));
+            __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(dstVal + j + 16));
+            __m256i v2 = _mm256_load_si256(reinterpret_cast<const __m256i *>(dstVal + j + 32));
+            __m256i v3 = _mm256_load_si256(reinterpret_cast<const __m256i *>(dstVal + j + 48));
+            for (int k = 0; k < tk; ++k) {
+                const std::int16_t *w = addW[offset + k] + j;
+                v0 = _mm256_add_epi16(v0, _mm256_load_si256(reinterpret_cast<const __m256i *>(w)));
+                v1 = _mm256_add_epi16(v1, _mm256_load_si256(reinterpret_cast<const __m256i *>(w + 16)));
+                v2 = _mm256_add_epi16(v2, _mm256_load_si256(reinterpret_cast<const __m256i *>(w + 32)));
+                v3 = _mm256_add_epi16(v3, _mm256_load_si256(reinterpret_cast<const __m256i *>(w + 48)));
+            }
+            _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j), v0);
+            _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j + 16), v1);
+            _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j + 32), v2);
+            _mm256_store_si256(reinterpret_cast<__m256i *>(dstVal + j + 48), v3);
+        }
+    }
+
+    __m256i p = _mm256_setzero_si256();
+    for (int a = 0; a < addCount; ++a) {
+        p = _mm256_add_epi32(
+            p, _mm256_load_si256(reinterpret_cast<const __m256i *>(addP[a])));
+    }
+    _mm256_store_si256(reinterpret_cast<__m256i *>(dstPsqt), p);
+}
+
+NNUE_TARGET_AVX2 std::int32_t forwardNetworkAvx2(
+    const std::int16_t *stmVal, const std::int16_t *oppVal,
+    const std::int32_t *fc0Bias, const std::int8_t *fc0WeightCol,
+    const std::int32_t *fc1Bias, const std::int8_t *fc1WeightCol,
+    std::int32_t fc2Bias, const std::int8_t *fc2Weight) {
+    alignas(64) std::array<std::uint8_t, L1> transformed{};
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i max127 = _mm256_set1_epi16(127);
+
+    // Pairwise clipped activation: 1536 -> 768 per perspective.
+    const std::int16_t *sources[2] = {stmVal, oppVal};
+    for (int p = 0; p < 2; ++p) {
+        const std::int16_t *src = sources[p];
+        std::uint8_t *dst = transformed.data() + p * L1Half;
+        for (int j = 0; j < L1Half; j += 32) {
+            const __m256i a0 = _mm256_min_epi16(
+                _mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i *>(src + j)), zero),
+                max127);
+            const __m256i b0 = _mm256_min_epi16(
+                _mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i *>(src + j + L1Half)), zero),
+                max127);
+            const __m256i prod0 = _mm256_srli_epi16(_mm256_mullo_epi16(a0, b0), 7);
+
+            const __m256i a1 = _mm256_min_epi16(
+                _mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i *>(src + j + 16)), zero),
+                max127);
+            const __m256i b1 = _mm256_min_epi16(
+                _mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i *>(src + j + 16 + L1Half)), zero),
+                max127);
+            const __m256i prod1 = _mm256_srli_epi16(_mm256_mullo_epi16(a1, b1), 7);
+
+            const __m256i packed = _mm256_permute4x64_epi64(
+                _mm256_packus_epi16(prod0, prod1), 0xD8);
+            _mm256_store_si256(reinterpret_cast<__m256i *>(dst + j), packed);
+        }
+    }
+
+    // Collect non-zero 4-byte blocks from `transformed`.
+    constexpr int NumBlocks0 = L1 / 4;
+    const auto *inputs32 = reinterpret_cast<const std::uint32_t *>(transformed.data());
+    std::uint16_t nzBlocks[NumBlocks0];
+    int nzCount = 0;
+    for (int i = 0; i < NumBlocks0; i += 8) {
+        const __m256i v = _mm256_load_si256(
+            reinterpret_cast<const __m256i *>(inputs32 + i));
+        const __m256i isZero = _mm256_cmpeq_epi32(v, zero);
+        unsigned mask = static_cast<unsigned>(
+                            ~_mm256_movemask_ps(_mm256_castsi256_ps(isZero))) &
+                        0xFFu;
+        while (mask != 0) {
+            const int bit = std::countr_zero(mask);
+            nzBlocks[nzCount++] = static_cast<std::uint16_t>(i + bit);
+            mask &= mask - 1;
+        }
+    }
+
+    // Sparse fc0: 1536 -> 16 neurons (two __m256i accumulators).
+    __m256i acc0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(fc0Bias));
+    __m256i acc1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(fc0Bias + 8));
     const __m256i ones = _mm256_set1_epi16(1);
-    for (int i = 0; i < length; i += 32) {
-        const __m256i va = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i *>(a + i));
-        const __m256i vb = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i *>(b + i));
-        const __m256i prod = _mm256_maddubs_epi16(va, vb);
-        sum = _mm256_add_epi32(sum, _mm256_madd_epi16(prod, ones));
+
+    for (int k = 0; k < nzCount; ++k) {
+        const int b = nzBlocks[k];
+        const __m256i in = _mm256_set1_epi32(static_cast<std::int32_t>(inputs32[b]));
+        const std::int8_t *col = fc0WeightCol + b * (L2Padded * 4);
+        const __m256i w0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(col));
+        const __m256i w1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(col + 32));
+        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(in, w0), ones));
+        acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(in, w1), ones));
     }
-    const __m128i lo = _mm256_castsi256_si128(sum);
-    const __m128i hi = _mm256_extracti128_si256(sum, 1);
+
+    alignas(64) std::array<std::int32_t, L2Padded> fc0Out{};
+    _mm256_store_si256(reinterpret_cast<__m256i *>(fc0Out.data()), acc0);
+    _mm256_store_si256(reinterpret_cast<__m256i *>(fc0Out.data() + 8), acc1);
+
+    const std::int32_t fwdOut =
+        static_cast<std::int32_t>((static_cast<std::int64_t>(fc0Out[L2]) *
+                                   (600 * OutputScale)) /
+                                  (127 * (1 << WeightScaleBits)));
+
+    // Dual activation (SqrClippedReLU || ClippedReLU) into 32 padded inputs.
+    alignas(64) std::array<std::uint8_t, L2Input> ac1{};
+    for (int i = 0; i < L2; ++i) {
+        const std::int64_t x = fc0Out[i];
+        const std::int64_t sqr = (x * x) >> (2 * WeightScaleBits + 7);
+        ac1[i] = static_cast<std::uint8_t>(std::clamp<std::int64_t>(sqr, 0, 127));
+        ac1[L2 + i] = static_cast<std::uint8_t>(
+            std::clamp<std::int32_t>(fc0Out[i] >> WeightScaleBits, 0, 127));
+    }
+    ac1[30] = 0;
+    ac1[31] = 0;
+
+    // Layer 1 (32 -> 32) using column-packed weights (4x __m256i = 32 neurons).
+    const auto *ac1_32 = reinterpret_cast<const std::uint32_t *>(ac1.data());
+    __m256i l1_0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(fc1Bias));
+    __m256i l1_1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(fc1Bias + 8));
+    __m256i l1_2 = _mm256_load_si256(reinterpret_cast<const __m256i *>(fc1Bias + 16));
+    __m256i l1_3 = _mm256_load_si256(reinterpret_cast<const __m256i *>(fc1Bias + 24));
+
+    constexpr int NumBlocks1 = L2Input / 4;
+    for (int b = 0; b < NumBlocks1; ++b) {
+        const std::uint32_t x = ac1_32[b];
+        if (x == 0) {
+            continue;
+        }
+        const __m256i in = _mm256_set1_epi32(static_cast<std::int32_t>(x));
+        const std::int8_t *col = fc1WeightCol + b * (L3 * 4);
+        l1_0 = _mm256_add_epi32(l1_0, _mm256_madd_epi16(_mm256_maddubs_epi16(in, _mm256_load_si256(reinterpret_cast<const __m256i *>(col + 0))), ones));
+        l1_1 = _mm256_add_epi32(l1_1, _mm256_madd_epi16(_mm256_maddubs_epi16(in, _mm256_load_si256(reinterpret_cast<const __m256i *>(col + 32))), ones));
+        l1_2 = _mm256_add_epi32(l1_2, _mm256_madd_epi16(_mm256_maddubs_epi16(in, _mm256_load_si256(reinterpret_cast<const __m256i *>(col + 64))), ones));
+        l1_3 = _mm256_add_epi32(l1_3, _mm256_madd_epi16(_mm256_maddubs_epi16(in, _mm256_load_si256(reinterpret_cast<const __m256i *>(col + 96))), ones));
+    }
+
+    // Shift >> 6, clamp [0, 127], and pack 32 int32s -> 32 uint8s in one __m256i.
+    l1_0 = _mm256_srai_epi32(l1_0, WeightScaleBits);
+    l1_1 = _mm256_srai_epi32(l1_1, WeightScaleBits);
+    l1_2 = _mm256_srai_epi32(l1_2, WeightScaleBits);
+    l1_3 = _mm256_srai_epi32(l1_3, WeightScaleBits);
+    const __m256i p16_0 = _mm256_min_epi16(_mm256_max_epi16(_mm256_packs_epi32(l1_0, l1_1), zero), max127);
+    const __m256i p16_1 = _mm256_min_epi16(_mm256_max_epi16(_mm256_packs_epi32(l1_2, l1_3), zero), max127);
+    // packs_epi32 interleaves 128-bit lanes; packus_epi16 interleaves again.
+    // Fixing lane order with permutevar8x32 or extracting lanes:
+    const __m256i packed16 = _mm256_packus_epi16(p16_0, p16_1);
+    const __m256i ac2Vec = _mm256_permutevar8x32_epi32(
+        packed16, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+
+    // Layer 2 (32 -> 1).
+    const __m256i w2 = _mm256_load_si256(reinterpret_cast<const __m256i *>(fc2Weight));
+    const __m256i prod2 = _mm256_madd_epi16(_mm256_maddubs_epi16(ac2Vec, w2), ones);
+    const __m128i lo = _mm256_castsi256_si128(prod2);
+    const __m128i hi = _mm256_extracti128_si256(prod2, 1);
     __m128i s = _mm_add_epi32(lo, hi);
     s = _mm_hadd_epi32(s, s);
     s = _mm_hadd_epi32(s, s);
-    return _mm_cvtsi128_si32(s);
-#else
-    std::int32_t sum = 0;
-    for (int i = 0; i < length; ++i) {
-        sum += static_cast<std::int32_t>(a[i]) * static_cast<std::int32_t>(b[i]);
+    const std::int32_t fc2Out = fc2Bias + _mm_cvtsi128_si32(s);
+
+    return (fc2Out + fwdOut) / OutputScale;
+}
+
+// ---------------------------------------------------------------------------
+// x86_64 SSE4.1 + SSSE3 kernels (target("sse4.1,ssse3")).
+// ---------------------------------------------------------------------------
+
+NNUE_TARGET_SSE41 void applyDeltaSse41(
+    const std::int16_t *srcVal, const std::int32_t *srcPsqt,
+    std::int16_t *dstVal, std::int32_t *dstPsqt,
+    const std::int16_t *const *subW, const std::int32_t *const *subP, int subCount,
+    const std::int16_t *const *addW, const std::int32_t *const *addP, int addCount) {
+    for (int j = 0; j < L1; j += 8) {
+        __m128i v = _mm_load_si128(reinterpret_cast<const __m128i *>(srcVal + j));
+        for (int s = 0; s < subCount; ++s) {
+            v = _mm_sub_epi16(
+                v, _mm_load_si128(reinterpret_cast<const __m128i *>(subW[s] + j)));
+        }
+        for (int a = 0; a < addCount; ++a) {
+            v = _mm_add_epi16(
+                v, _mm_load_si128(reinterpret_cast<const __m128i *>(addW[a] + j)));
+        }
+        _mm_store_si128(reinterpret_cast<__m128i *>(dstVal + j), v);
     }
-    return sum;
+
+    for (int b = 0; b < PsqtBuckets; b += 4) {
+        __m128i p = _mm_load_si128(reinterpret_cast<const __m128i *>(srcPsqt + b));
+        for (int s = 0; s < subCount; ++s) {
+            p = _mm_sub_epi32(
+                p, _mm_load_si128(reinterpret_cast<const __m128i *>(subP[s] + b)));
+        }
+        for (int a = 0; a < addCount; ++a) {
+            p = _mm_add_epi32(
+                p, _mm_load_si128(reinterpret_cast<const __m128i *>(addP[a] + b)));
+        }
+        _mm_store_si128(reinterpret_cast<__m128i *>(dstPsqt + b), p);
+    }
+}
+
+NNUE_TARGET_SSE41 void accumulateFeaturesSse41(
+    const std::int16_t *baseVal, std::int16_t *dstVal, std::int32_t *dstPsqt,
+    const std::int16_t *const *addW, const std::int32_t *const *addP, int addCount) {
+    for (int j = 0; j < L1; j += 8) {
+        __m128i v = _mm_load_si128(reinterpret_cast<const __m128i *>(baseVal + j));
+        for (int a = 0; a < addCount; ++a) {
+            v = _mm_add_epi16(
+                v, _mm_load_si128(reinterpret_cast<const __m128i *>(addW[a] + j)));
+        }
+        _mm_store_si128(reinterpret_cast<__m128i *>(dstVal + j), v);
+    }
+
+    for (int b = 0; b < PsqtBuckets; b += 4) {
+        __m128i p = _mm_setzero_si128();
+        for (int a = 0; a < addCount; ++a) {
+            p = _mm_add_epi32(
+                p, _mm_load_si128(reinterpret_cast<const __m128i *>(addP[a] + b)));
+        }
+        _mm_store_si128(reinterpret_cast<__m128i *>(dstPsqt + b), p);
+    }
+}
+
+NNUE_TARGET_SSE41 std::int32_t forwardNetworkSse41(
+    const std::int16_t *stmVal, const std::int16_t *oppVal,
+    const std::int32_t *fc0Bias, const std::int8_t *fc0WeightCol,
+    const std::int32_t *fc1Bias, const std::int8_t *fc1WeightCol,
+    std::int32_t fc2Bias, const std::int8_t *fc2Weight) {
+    alignas(64) std::array<std::uint8_t, L1> transformed{};
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i max127 = _mm_set1_epi16(127);
+
+    const std::int16_t *sources[2] = {stmVal, oppVal};
+    for (int p = 0; p < 2; ++p) {
+        const std::int16_t *src = sources[p];
+        std::uint8_t *dst = transformed.data() + p * L1Half;
+        for (int j = 0; j < L1Half; j += 16) {
+            const __m128i a0 = _mm_min_epi16(
+                _mm_max_epi16(_mm_load_si128(reinterpret_cast<const __m128i *>(src + j)), zero),
+                max127);
+            const __m128i b0 = _mm_min_epi16(
+                _mm_max_epi16(_mm_load_si128(reinterpret_cast<const __m128i *>(src + j + L1Half)), zero),
+                max127);
+            const __m128i prod0 = _mm_srli_epi16(_mm_mullo_epi16(a0, b0), 7);
+
+            const __m128i a1 = _mm_min_epi16(
+                _mm_max_epi16(_mm_load_si128(reinterpret_cast<const __m128i *>(src + j + 8)), zero),
+                max127);
+            const __m128i b1 = _mm_min_epi16(
+                _mm_max_epi16(_mm_load_si128(reinterpret_cast<const __m128i *>(src + j + 8 + L1Half)), zero),
+                max127);
+            const __m128i prod1 = _mm_srli_epi16(_mm_mullo_epi16(a1, b1), 7);
+
+            _mm_store_si128(reinterpret_cast<__m128i *>(dst + j),
+                            _mm_packus_epi16(prod0, prod1));
+        }
+    }
+
+    __m128i acc0 = _mm_load_si128(reinterpret_cast<const __m128i *>(fc0Bias));
+    __m128i acc1 = _mm_load_si128(reinterpret_cast<const __m128i *>(fc0Bias + 4));
+    __m128i acc2 = _mm_load_si128(reinterpret_cast<const __m128i *>(fc0Bias + 8));
+    __m128i acc3 = _mm_load_si128(reinterpret_cast<const __m128i *>(fc0Bias + 12));
+    const __m128i ones = _mm_set1_epi16(1);
+
+    constexpr int NumBlocks0 = L1 / 4;
+    const auto *inputs32 = reinterpret_cast<const std::uint32_t *>(transformed.data());
+    for (int b = 0; b < NumBlocks0; ++b) {
+        const std::uint32_t x = inputs32[b];
+        if (x == 0) {
+            continue;
+        }
+        const __m128i in = _mm_set1_epi32(static_cast<std::int32_t>(x));
+        const std::int8_t *col = fc0WeightCol + b * (L2Padded * 4);
+        acc0 = _mm_add_epi32(acc0, _mm_madd_epi16(_mm_maddubs_epi16(in, _mm_load_si128(reinterpret_cast<const __m128i *>(col + 0))), ones));
+        acc1 = _mm_add_epi32(acc1, _mm_madd_epi16(_mm_maddubs_epi16(in, _mm_load_si128(reinterpret_cast<const __m128i *>(col + 16))), ones));
+        acc2 = _mm_add_epi32(acc2, _mm_madd_epi16(_mm_maddubs_epi16(in, _mm_load_si128(reinterpret_cast<const __m128i *>(col + 32))), ones));
+        acc3 = _mm_add_epi32(acc3, _mm_madd_epi16(_mm_maddubs_epi16(in, _mm_load_si128(reinterpret_cast<const __m128i *>(col + 48))), ones));
+    }
+
+    alignas(64) std::array<std::int32_t, L2Padded> fc0Out{};
+    _mm_store_si128(reinterpret_cast<__m128i *>(fc0Out.data()), acc0);
+    _mm_store_si128(reinterpret_cast<__m128i *>(fc0Out.data() + 4), acc1);
+    _mm_store_si128(reinterpret_cast<__m128i *>(fc0Out.data() + 8), acc2);
+    _mm_store_si128(reinterpret_cast<__m128i *>(fc0Out.data() + 12), acc3);
+
+    const std::int32_t fwdOut =
+        static_cast<std::int32_t>((static_cast<std::int64_t>(fc0Out[L2]) *
+                                   (600 * OutputScale)) /
+                                  (127 * (1 << WeightScaleBits)));
+
+    alignas(64) std::array<std::uint8_t, L2Input> ac1{};
+    for (int i = 0; i < L2; ++i) {
+        const std::int64_t x = fc0Out[i];
+        const std::int64_t sqr = (x * x) >> (2 * WeightScaleBits + 7);
+        ac1[i] = static_cast<std::uint8_t>(std::clamp<std::int64_t>(sqr, 0, 127));
+        ac1[L2 + i] = static_cast<std::uint8_t>(
+            std::clamp<std::int32_t>(fc0Out[i] >> WeightScaleBits, 0, 127));
+    }
+    ac1[30] = 0;
+    ac1[31] = 0;
+
+    __m128i l1[8];
+    for (int i = 0; i < 8; ++i) {
+        l1[i] = _mm_load_si128(reinterpret_cast<const __m128i *>(fc1Bias + i * 4));
+    }
+    const auto *ac1_32 = reinterpret_cast<const std::uint32_t *>(ac1.data());
+    constexpr int NumBlocks1 = L2Input / 4;
+    for (int b = 0; b < NumBlocks1; ++b) {
+        const std::uint32_t x = ac1_32[b];
+        if (x == 0) {
+            continue;
+        }
+        const __m128i in = _mm_set1_epi32(static_cast<std::int32_t>(x));
+        const std::int8_t *col = fc1WeightCol + b * (L3 * 4);
+        for (int i = 0; i < 8; ++i) {
+            l1[i] = _mm_add_epi32(
+                l1[i], _mm_madd_epi16(
+                           _mm_maddubs_epi16(in, _mm_load_si128(reinterpret_cast<const __m128i *>(col + i * 16))),
+                           ones));
+        }
+    }
+
+    alignas(64) std::array<std::uint8_t, L3> ac2{};
+    for (int i = 0; i < 2; ++i) {
+        const __m128i a = _mm_srai_epi32(l1[i * 4 + 0], WeightScaleBits);
+        const __m128i b = _mm_srai_epi32(l1[i * 4 + 1], WeightScaleBits);
+        const __m128i c = _mm_srai_epi32(l1[i * 4 + 2], WeightScaleBits);
+        const __m128i d = _mm_srai_epi32(l1[i * 4 + 3], WeightScaleBits);
+        const __m128i ab = _mm_min_epi16(_mm_max_epi16(_mm_packs_epi32(a, b), zero), max127);
+        const __m128i cd = _mm_min_epi16(_mm_max_epi16(_mm_packs_epi32(c, d), zero), max127);
+        _mm_store_si128(reinterpret_cast<__m128i *>(ac2.data() + i * 16),
+                        _mm_packus_epi16(ab, cd));
+    }
+
+    const __m128i p0 = _mm_madd_epi16(
+        _mm_maddubs_epi16(_mm_load_si128(reinterpret_cast<const __m128i *>(ac2.data())),
+                          _mm_load_si128(reinterpret_cast<const __m128i *>(fc2Weight))),
+        ones);
+    const __m128i p1 = _mm_madd_epi16(
+        _mm_maddubs_epi16(_mm_load_si128(reinterpret_cast<const __m128i *>(ac2.data() + 16)),
+                          _mm_load_si128(reinterpret_cast<const __m128i *>(fc2Weight + 16))),
+        ones);
+    __m128i s = _mm_add_epi32(p0, p1);
+    s = _mm_hadd_epi32(s, s);
+    s = _mm_hadd_epi32(s, s);
+    const std::int32_t fc2Out = fc2Bias + _mm_cvtsi128_si32(s);
+
+    return (fc2Out + fwdOut) / OutputScale;
+}
+
+enum class SimdArch {
+    Scalar,
+    Sse41,
+    Avx2
+};
+
+SimdArch detectSimdArch() {
+#if defined(_MSC_VER)
+    int info[4]{};
+    __cpuid(info, 0);
+    const int maxLeaf = info[0];
+    if (maxLeaf < 1) {
+        return SimdArch::Scalar;
+    }
+    __cpuid(info, 1);
+    const bool hasSsse3 = (info[2] & (1 << 9)) != 0;
+    const bool hasSse41 = (info[2] & (1 << 19)) != 0;
+    const bool hasOsxsave = (info[2] & (1 << 27)) != 0;
+    const bool hasAvx = (info[2] & (1 << 28)) != 0;
+    if (hasOsxsave && hasAvx && maxLeaf >= 7) {
+        const unsigned long long xcr0 = _xgetbv(0);
+        if ((xcr0 & 6) == 6) {
+            int info7[4]{};
+            __cpuidex(info7, 7, 0);
+            if ((info7[1] & (1 << 5)) != 0) {
+                return SimdArch::Avx2;
+            }
+        }
+    }
+    if (hasSse41 && hasSsse3) {
+        return SimdArch::Sse41;
+    }
+    return SimdArch::Scalar;
+#else
+    if (__builtin_cpu_supports("avx2")) {
+        return SimdArch::Avx2;
+    }
+    if (__builtin_cpu_supports("sse4.1") && __builtin_cpu_supports("ssse3")) {
+        return SimdArch::Sse41;
+    }
+    return SimdArch::Scalar;
 #endif
+}
+
+const SimdArch g_simdArch = detectSimdArch();
+
+#elif defined(NNUE_ARM64)
+
+// ---------------------------------------------------------------------------
+// ARM64 NEON kernels.
+// ---------------------------------------------------------------------------
+
+void applyDeltaNeon(
+    const std::int16_t *srcVal, const std::int32_t *srcPsqt,
+    std::int16_t *dstVal, std::int32_t *dstPsqt,
+    const std::int16_t *const *subW, const std::int32_t *const *subP, int subCount,
+    const std::int16_t *const *addW, const std::int32_t *const *addP, int addCount) {
+    for (int j = 0; j < L1; j += 8) {
+        int16x8_t v = vld1q_s16(srcVal + j);
+        for (int s = 0; s < subCount; ++s) {
+            v = vsubq_s16(v, vld1q_s16(subW[s] + j));
+        }
+        for (int a = 0; a < addCount; ++a) {
+            v = vaddq_s16(v, vld1q_s16(addW[a] + j));
+        }
+        vst1q_s16(dstVal + j, v);
+    }
+    for (int b = 0; b < PsqtBuckets; b += 4) {
+        int32x4_t p = vld1q_s32(srcPsqt + b);
+        for (int s = 0; s < subCount; ++s) {
+            p = vsubq_s32(p, vld1q_s32(subP[s] + b));
+        }
+        for (int a = 0; a < addCount; ++a) {
+            p = vaddq_s32(p, vld1q_s32(addP[a] + b));
+        }
+        vst1q_s32(dstPsqt + b, p);
+    }
+}
+
+void accumulateFeaturesNeon(
+    const std::int16_t *baseVal, std::int16_t *dstVal, std::int32_t *dstPsqt,
+    const std::int16_t *const *addW, const std::int32_t *const *addP, int addCount) {
+    for (int j = 0; j < L1; j += 8) {
+        int16x8_t v = vld1q_s16(baseVal + j);
+        for (int a = 0; a < addCount; ++a) {
+            v = vaddq_s16(v, vld1q_s16(addW[a] + j));
+        }
+        vst1q_s16(dstVal + j, v);
+    }
+    for (int b = 0; b < PsqtBuckets; b += 4) {
+        int32x4_t p = vdupq_n_s32(0);
+        for (int a = 0; a < addCount; ++a) {
+            p = vaddq_s32(p, vld1q_s32(addP[a] + b));
+        }
+        vst1q_s32(dstPsqt + b, p);
+    }
+}
+
+inline void neonAdd4Neurons(int32x4_t &acc, std::uint32_t x, const std::int8_t *w) {
+#if defined(__ARM_FEATURE_DOTPROD)
+    const int8x16_t in = vreinterpretq_s8_u32(vdupq_n_u32(x));
+    acc = vdotq_s32(acc, in, vld1q_s8(w));
+#else
+    // `x` bytes are in [0, 127], so signed and unsigned representations match.
+    const int8x8_t in = vreinterpret_s8_u32(vdup_n_u32(x));
+    const int8x16_t w16 = vld1q_s8(w);
+    const int16x8_t m0 = vmull_s8(in, vget_low_s8(w16));
+    const int16x8_t m1 = vmull_s8(in, vget_high_s8(w16));
+    const int16x8_t pair = vpaddq_s16(m0, m1);
+    acc = vpadalq_s16(acc, pair);
+#endif
+}
+
+std::int32_t forwardNetworkNeon(
+    const std::int16_t *stmVal, const std::int16_t *oppVal,
+    const std::int32_t *fc0Bias, const std::int8_t *fc0WeightCol,
+    const std::int32_t *fc1Bias, const std::int8_t *fc1WeightCol,
+    std::int32_t fc2Bias, const std::int8_t *fc2Weight) {
+    alignas(64) std::array<std::uint8_t, L1> transformed{};
+    const int16x8_t zero = vdupq_n_s16(0);
+    const int16x8_t max127 = vdupq_n_s16(127);
+
+    const std::int16_t *sources[2] = {stmVal, oppVal};
+    for (int p = 0; p < 2; ++p) {
+        const std::int16_t *src = sources[p];
+        std::uint8_t *dst = transformed.data() + p * L1Half;
+        for (int j = 0; j < L1Half; j += 16) {
+            const int16x8_t a0 = vminq_s16(vmaxq_s16(vld1q_s16(src + j), zero), max127);
+            const int16x8_t b0 = vminq_s16(vmaxq_s16(vld1q_s16(src + j + L1Half), zero), max127);
+            const uint8x8_t u0 = vqshrun_n_s16(vmulq_s16(a0, b0), 7);
+
+            const int16x8_t a1 = vminq_s16(vmaxq_s16(vld1q_s16(src + j + 8), zero), max127);
+            const int16x8_t b1 = vminq_s16(vmaxq_s16(vld1q_s16(src + j + 8 + L1Half), zero), max127);
+            const uint8x8_t u1 = vqshrun_n_s16(vmulq_s16(a1, b1), 7);
+
+            vst1q_u8(dst + j, vcombine_u8(u0, u1));
+        }
+    }
+
+    int32x4_t acc0 = vld1q_s32(fc0Bias + 0);
+    int32x4_t acc1 = vld1q_s32(fc0Bias + 4);
+    int32x4_t acc2 = vld1q_s32(fc0Bias + 8);
+    int32x4_t acc3 = vld1q_s32(fc0Bias + 12);
+
+    constexpr int NumBlocks0 = L1 / 4;
+    const auto *inputs32 = reinterpret_cast<const std::uint32_t *>(transformed.data());
+    for (int b = 0; b < NumBlocks0; ++b) {
+        const std::uint32_t x = inputs32[b];
+        if (x == 0) {
+            continue;
+        }
+        const std::int8_t *col = fc0WeightCol + b * (L2Padded * 4);
+        neonAdd4Neurons(acc0, x, col + 0);
+        neonAdd4Neurons(acc1, x, col + 16);
+        neonAdd4Neurons(acc2, x, col + 32);
+        neonAdd4Neurons(acc3, x, col + 48);
+    }
+
+    alignas(64) std::array<std::int32_t, L2Padded> fc0Out{};
+    vst1q_s32(fc0Out.data() + 0, acc0);
+    vst1q_s32(fc0Out.data() + 4, acc1);
+    vst1q_s32(fc0Out.data() + 8, acc2);
+    vst1q_s32(fc0Out.data() + 12, acc3);
+
+    const std::int32_t fwdOut =
+        static_cast<std::int32_t>((static_cast<std::int64_t>(fc0Out[L2]) *
+                                   (600 * OutputScale)) /
+                                  (127 * (1 << WeightScaleBits)));
+
+    alignas(64) std::array<std::uint8_t, L2Input> ac1{};
+    for (int i = 0; i < L2; ++i) {
+        const std::int64_t x = fc0Out[i];
+        const std::int64_t sqr = (x * x) >> (2 * WeightScaleBits + 7);
+        ac1[i] = static_cast<std::uint8_t>(std::clamp<std::int64_t>(sqr, 0, 127));
+        ac1[L2 + i] = static_cast<std::uint8_t>(
+            std::clamp<std::int32_t>(fc0Out[i] >> WeightScaleBits, 0, 127));
+    }
+    ac1[30] = 0;
+    ac1[31] = 0;
+
+    int32x4_t l1[8];
+    for (int i = 0; i < 8; ++i) {
+        l1[i] = vld1q_s32(fc1Bias + i * 4);
+    }
+    const auto *ac1_32 = reinterpret_cast<const std::uint32_t *>(ac1.data());
+    constexpr int NumBlocks1 = L2Input / 4;
+    for (int b = 0; b < NumBlocks1; ++b) {
+        const std::uint32_t x = ac1_32[b];
+        if (x == 0) {
+            continue;
+        }
+        const std::int8_t *col = fc1WeightCol + b * (L3 * 4);
+        for (int i = 0; i < 8; ++i) {
+            neonAdd4Neurons(l1[i], x, col + i * 16);
+        }
+    }
+
+    alignas(64) std::array<std::uint8_t, L3> ac2{};
+    for (int i = 0; i < 2; ++i) {
+        const int16x4_t a = vqmovn_s32(vshrq_n_s32(l1[i * 4 + 0], WeightScaleBits));
+        const int16x4_t b = vqmovn_s32(vshrq_n_s32(l1[i * 4 + 1], WeightScaleBits));
+        const int16x4_t c = vqmovn_s32(vshrq_n_s32(l1[i * 4 + 2], WeightScaleBits));
+        const int16x4_t d = vqmovn_s32(vshrq_n_s32(l1[i * 4 + 3], WeightScaleBits));
+        const int16x8_t ab = vminq_s16(vmaxq_s16(vcombine_s16(a, b), zero), max127);
+        const int16x8_t cd = vminq_s16(vmaxq_s16(vcombine_s16(c, d), zero), max127);
+        vst1q_u8(ac2.data() + i * 16,
+                 vcombine_u8(vqmovun_s16(ab), vqmovun_s16(cd)));
+    }
+
+    int32x4_t sum2 = vdupq_n_s32(0);
+    for (int i = 0; i < L3; i += 16) {
+        const int8x16_t a = vreinterpretq_s8_u8(vld1q_u8(ac2.data() + i));
+        const int8x16_t w = vld1q_s8(fc2Weight + i);
+#if defined(__ARM_FEATURE_DOTPROD)
+        sum2 = vdotq_s32(sum2, a, w);
+#else
+        const int16x8_t m0 = vmull_s8(vget_low_s8(a), vget_low_s8(w));
+        const int16x8_t m1 = vmull_s8(vget_high_s8(a), vget_high_s8(w));
+        sum2 = vpadalq_s16(sum2, vpaddq_s16(m0, m1));
+#endif
+    }
+    const std::int32_t fc2Out = fc2Bias + vaddvq_s32(sum2);
+    return (fc2Out + fwdOut) / OutputScale;
+}
+
+#endif
+
+void dispatchApplyDelta(const std::int16_t *srcVal, const std::int32_t *srcPsqt,
+                        std::int16_t *dstVal, std::int32_t *dstPsqt,
+                        const std::int16_t *const *subW,
+                        const std::int32_t *const *subP, int subCount,
+                        const std::int16_t *const *addW,
+                        const std::int32_t *const *addP, int addCount) {
+#if defined(NNUE_X86_64)
+    if (g_simdArch == SimdArch::Avx2) {
+        applyDeltaAvx2(srcVal, srcPsqt, dstVal, dstPsqt, subW, subP, subCount,
+                       addW, addP, addCount);
+        return;
+    }
+    if (g_simdArch == SimdArch::Sse41) {
+        applyDeltaSse41(srcVal, srcPsqt, dstVal, dstPsqt, subW, subP, subCount,
+                        addW, addP, addCount);
+        return;
+    }
+#elif defined(NNUE_ARM64)
+    applyDeltaNeon(srcVal, srcPsqt, dstVal, dstPsqt, subW, subP, subCount,
+                   addW, addP, addCount);
+    return;
+#endif
+    applyDeltaScalar(srcVal, srcPsqt, dstVal, dstPsqt, subW, subP, subCount,
+                     addW, addP, addCount);
+}
+
+void dispatchAccumulateFeatures(const std::int16_t *baseVal,
+                                std::int16_t *dstVal, std::int32_t *dstPsqt,
+                                const std::int16_t *const *addW,
+                                const std::int32_t *const *addP, int addCount) {
+#if defined(NNUE_X86_64)
+    if (g_simdArch == SimdArch::Avx2) {
+        accumulateFeaturesAvx2(baseVal, dstVal, dstPsqt, addW, addP, addCount);
+        return;
+    }
+    if (g_simdArch == SimdArch::Sse41) {
+        accumulateFeaturesSse41(baseVal, dstVal, dstPsqt, addW, addP, addCount);
+        return;
+    }
+#elif defined(NNUE_ARM64)
+    accumulateFeaturesNeon(baseVal, dstVal, dstPsqt, addW, addP, addCount);
+    return;
+#endif
+    accumulateFeaturesScalar(baseVal, dstVal, dstPsqt, addW, addP, addCount);
+}
+
+std::int32_t dispatchForwardNetwork(const std::int16_t *stmVal,
+                                    const std::int16_t *oppVal,
+                                    const std::int32_t *fc0Bias,
+                                    const std::int8_t *fc0WeightCol,
+                                    const std::int32_t *fc1Bias,
+                                    const std::int8_t *fc1WeightCol,
+                                    std::int32_t fc2Bias,
+                                    const std::int8_t *fc2Weight) {
+#if defined(NNUE_X86_64)
+    if (g_simdArch == SimdArch::Avx2) {
+        return forwardNetworkAvx2(stmVal, oppVal, fc0Bias, fc0WeightCol,
+                                  fc1Bias, fc1WeightCol, fc2Bias, fc2Weight);
+    }
+    if (g_simdArch == SimdArch::Sse41) {
+        return forwardNetworkSse41(stmVal, oppVal, fc0Bias, fc0WeightCol,
+                                   fc1Bias, fc1WeightCol, fc2Bias, fc2Weight);
+    }
+#elif defined(NNUE_ARM64)
+    return forwardNetworkNeon(stmVal, oppVal, fc0Bias, fc0WeightCol,
+                              fc1Bias, fc1WeightCol, fc2Bias, fc2Weight);
+#endif
+    return forwardNetworkScalar(stmVal, oppVal, fc0Bias, fc0WeightCol,
+                                fc1Bias, fc1WeightCol, fc2Bias, fc2Weight);
 }
 
 std::mutex g_activeNetworkMutex;
 std::shared_ptr<const Network> g_activeNetwork;
 
 } // namespace
+
+const char *activeSimdBackend() {
+#if defined(NNUE_X86_64)
+    switch (g_simdArch) {
+    case SimdArch::Avx2:  return "AVX2";
+    case SimdArch::Sse41: return "SSE4.1";
+    case SimdArch::Scalar: return "Scalar";
+    }
+    return "Scalar";
+#elif defined(NNUE_ARM64)
+#if defined(__ARM_FEATURE_DOTPROD)
+    return "NEON-DotProd";
+#else
+    return "NEON";
+#endif
+#else
+    return "Scalar";
+#endif
+}
 
 int Network::featureIndex(int perspective, int kingFastSq, int pieceFastSq,
                           HeuristicSearch::FastColor pieceColor,
@@ -358,6 +1203,24 @@ bool Network::loadFromFile(const QString &filePath, QString *errorOut) {
             clear();
             return false;
         }
+
+        // Pre-transpose fc0 and fc1 into 4-byte column-packed blocks.
+        for (int b = 0; b < L1 / 4; ++b) {
+            for (int n = 0; n < L2Padded; ++n) {
+                for (int r = 0; r < 4; ++r) {
+                    stack.fc0WeightCol[(b * L2Padded + n) * 4 + r] =
+                        stack.fc0Weight[n * L1 + 4 * b + r];
+                }
+            }
+        }
+        for (int b = 0; b < L2Input / 4; ++b) {
+            for (int n = 0; n < L3; ++n) {
+                for (int r = 0; r < 4; ++r) {
+                    stack.fc1WeightCol[(b * L3 + n) * 4 + r] =
+                        stack.fc1Weight[n * L2Input + 4 * b + r];
+                }
+            }
+        }
     }
 
     if (reader.pos != reader.size) {
@@ -379,9 +1242,7 @@ void Network::clear() {
     loadedPath_.clear();
     description_.clear();
     ftWeights_.clear();
-    ftWeights_.shrink_to_fit();
     psqtWeights_.clear();
-    psqtWeights_.shrink_to_fit();
 }
 
 void Network::refreshPerspective(const HeuristicSearch::FastBoard &pos,
@@ -391,26 +1252,30 @@ void Network::refreshPerspective(const HeuristicSearch::FastBoard &pos,
         acc.valid[perspective] = false;
         return;
     }
-    std::memcpy(acc.values[perspective].data(), ftBiases_.data(),
-                sizeof(std::int16_t) * L1);
-    acc.psqt[perspective].fill(0);
+
+    const std::int16_t *addW[MaxFeaturesPerRefresh];
+    const std::int32_t *addP[MaxFeaturesPerRefresh];
+    int addCount = 0;
 
     for (int colorIdx = 0; colorIdx < 2; ++colorIdx) {
         const auto color = static_cast<HeuristicSearch::FastColor>(colorIdx);
         for (int pt = HeuristicSearch::Pawn; pt <= HeuristicSearch::King; ++pt) {
             const auto piece = static_cast<HeuristicSearch::FastPiece>(pt);
             HeuristicSearch::Bitboard bb = pos.pieces(color, piece);
-            while (bb != 0) {
+            while (bb != 0 && addCount < MaxFeaturesPerRefresh) {
                 const int sq = HeuristicSearch::popLsb(bb);
                 const int idx = featureIndex(perspective, kingSq, sq, color, piece);
-                addFeature(acc.values[perspective].data(),
-                           acc.psqt[perspective].data(),
-                           ftWeights_.data() + static_cast<std::size_t>(idx) * L1,
-                           psqtWeights_.data() +
-                               static_cast<std::size_t>(idx) * PsqtBuckets);
+                addW[addCount] = ftWeights_.data() + static_cast<std::size_t>(idx) * L1;
+                addP[addCount] = psqtWeights_.data() + static_cast<std::size_t>(idx) * PsqtBuckets;
+                ++addCount;
             }
         }
     }
+
+    dispatchAccumulateFeatures(ftBiases_.data(),
+                               acc.values[perspective].data(),
+                               acc.psqt[perspective].data(),
+                               addW, addP, addCount);
     acc.valid[perspective] = true;
 }
 
@@ -420,36 +1285,160 @@ void Network::refreshAccumulator(const HeuristicSearch::FastBoard &pos,
     refreshPerspective(pos, HeuristicSearch::Black, acc);
 }
 
+void Network::refreshPerspectiveWithCache(const HeuristicSearch::FastBoard &pos,
+                                          int perspective, Accumulator &acc,
+                                          FinnyTable &cache) const {
+    if (cache.owner != this) {
+        cache.clear();
+        cache.owner = this;
+    }
+    const int kingSq = pos.kingSq[perspective];
+    if (kingSq >= 64) {
+        acc.valid[perspective] = false;
+        return;
+    }
+
+    const int ksqSf = kingSq ^ 56;
+    const int verticalFlip = (perspective == HeuristicSearch::White) ? 0 : 56;
+    const int mirror = ((ksqSf & 7) < 4) ? 1 : 0;
+    const int bucket = kingBucketForSfSquare(ksqSf ^ verticalFlip);
+    FinnyEntry &entry = cache.entries[perspective][mirror * 32 + bucket];
+
+    if (entry.valid) {
+        const std::int16_t *subW[MaxFeaturesPerRefresh];
+        const std::int32_t *subP[MaxFeaturesPerRefresh];
+        const std::int16_t *addW[MaxFeaturesPerRefresh];
+        const std::int32_t *addP[MaxFeaturesPerRefresh];
+        int subCount = 0;
+        int addCount = 0;
+        bool overflow = false;
+
+        for (int colorIdx = 0; colorIdx < 2 && !overflow; ++colorIdx) {
+            const auto color = static_cast<HeuristicSearch::FastColor>(colorIdx);
+            for (int pt = HeuristicSearch::Pawn; pt <= HeuristicSearch::King; ++pt) {
+                const auto piece = static_cast<HeuristicSearch::FastPiece>(pt);
+                const HeuristicSearch::Bitboard prevBB =
+                    entry.byColor[colorIdx] & entry.byType[pt];
+                const HeuristicSearch::Bitboard currBB = pos.pieces(color, piece);
+                HeuristicSearch::Bitboard removed = prevBB & ~currBB;
+                HeuristicSearch::Bitboard added = currBB & ~prevBB;
+
+                while (removed != 0) {
+                    if (subCount >= MaxFeaturesPerRefresh) {
+                        overflow = true;
+                        break;
+                    }
+                    const int sq = HeuristicSearch::popLsb(removed);
+                    const int idx = featureIndex(perspective, kingSq, sq, color, piece);
+                    subW[subCount] = ftWeights_.data() + static_cast<std::size_t>(idx) * L1;
+                    subP[subCount] = psqtWeights_.data() + static_cast<std::size_t>(idx) * PsqtBuckets;
+                    ++subCount;
+                }
+                while (added != 0 && !overflow) {
+                    if (addCount >= MaxFeaturesPerRefresh) {
+                        overflow = true;
+                        break;
+                    }
+                    const int sq = HeuristicSearch::popLsb(added);
+                    const int idx = featureIndex(perspective, kingSq, sq, color, piece);
+                    addW[addCount] = ftWeights_.data() + static_cast<std::size_t>(idx) * L1;
+                    addP[addCount] = psqtWeights_.data() + static_cast<std::size_t>(idx) * PsqtBuckets;
+                    ++addCount;
+                }
+            }
+        }
+
+        const int totalPieces = std::popcount(pos.occupancy());
+        if (!overflow && subCount + addCount < totalPieces) {
+            if (subCount > 0 || addCount > 0) {
+                dispatchApplyDelta(entry.values.data(), entry.psqt.data(),
+                                   entry.values.data(), entry.psqt.data(),
+                                   subW, subP, subCount, addW, addP, addCount);
+            }
+            entry.byColor = pos.byColor;
+            entry.byType = pos.byType;
+            std::memcpy(acc.values[perspective].data(), entry.values.data(),
+                        sizeof(std::int16_t) * L1);
+            acc.psqt[perspective] = entry.psqt;
+            acc.valid[perspective] = true;
+            return;
+        }
+    }
+
+    // Full rebuild into Finny entry.
+    const std::int16_t *addW[MaxFeaturesPerRefresh];
+    const std::int32_t *addP[MaxFeaturesPerRefresh];
+    int addCount = 0;
+    for (int colorIdx = 0; colorIdx < 2; ++colorIdx) {
+        const auto color = static_cast<HeuristicSearch::FastColor>(colorIdx);
+        for (int pt = HeuristicSearch::Pawn; pt <= HeuristicSearch::King; ++pt) {
+            const auto piece = static_cast<HeuristicSearch::FastPiece>(pt);
+            HeuristicSearch::Bitboard bb = pos.pieces(color, piece);
+            while (bb != 0 && addCount < MaxFeaturesPerRefresh) {
+                const int sq = HeuristicSearch::popLsb(bb);
+                const int idx = featureIndex(perspective, kingSq, sq, color, piece);
+                addW[addCount] = ftWeights_.data() + static_cast<std::size_t>(idx) * L1;
+                addP[addCount] = psqtWeights_.data() + static_cast<std::size_t>(idx) * PsqtBuckets;
+                ++addCount;
+            }
+        }
+    }
+
+    dispatchAccumulateFeatures(ftBiases_.data(),
+                               entry.values.data(), entry.psqt.data(),
+                               addW, addP, addCount);
+    entry.byColor = pos.byColor;
+    entry.byType = pos.byType;
+    entry.valid = true;
+
+    std::memcpy(acc.values[perspective].data(), entry.values.data(),
+                sizeof(std::int16_t) * L1);
+    acc.psqt[perspective] = entry.psqt;
+    acc.valid[perspective] = true;
+}
+
+void Network::updatePerspective(int kingSq, int perspective,
+                                const Accumulator &src,
+                                const DirtyUpdate &update,
+                                Accumulator &dst) const {
+    const std::int16_t *subW[3];
+    const std::int32_t *subP[3];
+    const std::int16_t *addW[3];
+    const std::int32_t *addP[3];
+
+    for (int i = 0; i < update.removedCount; ++i) {
+        const auto &c = update.removed[i];
+        const int idx = featureIndex(perspective, kingSq, c.sq, c.color, c.piece);
+        subW[i] = ftWeights_.data() + static_cast<std::size_t>(idx) * L1;
+        subP[i] = psqtWeights_.data() + static_cast<std::size_t>(idx) * PsqtBuckets;
+    }
+    for (int i = 0; i < update.addedCount; ++i) {
+        const auto &c = update.added[i];
+        const int idx = featureIndex(perspective, kingSq, c.sq, c.color, c.piece);
+        addW[i] = ftWeights_.data() + static_cast<std::size_t>(idx) * L1;
+        addP[i] = psqtWeights_.data() + static_cast<std::size_t>(idx) * PsqtBuckets;
+    }
+
+    dispatchApplyDelta(src.values[perspective].data(),
+                       src.psqt[perspective].data(),
+                       dst.values[perspective].data(),
+                       dst.psqt[perspective].data(),
+                       subW, subP, update.removedCount,
+                       addW, addP, update.addedCount);
+    dst.valid[perspective] = true;
+}
+
 void Network::updateAccumulator(const HeuristicSearch::FastBoard &pos,
                                 const Accumulator &src,
                                 const DirtyUpdate &update,
                                 Accumulator &dst) const {
     for (int persp = 0; persp < 2; ++persp) {
-        if (!src.valid[persp] || update.kingMoved[persp]) {
+        if (!src.valid[persp] || update.kingMoved[persp] ||
+            pos.kingSq[persp] >= 64) {
             refreshPerspective(pos, persp, dst);
             continue;
         }
-        dst.values[persp] = src.values[persp];
-        dst.psqt[persp] = src.psqt[persp];
-        const int kingSq = pos.kingSq[persp];
-
-        for (int i = 0; i < update.removedCount; ++i) {
-            const auto &c = update.removed[i];
-            const int idx = featureIndex(persp, kingSq, c.sq, c.color, c.piece);
-            subFeature(dst.values[persp].data(), dst.psqt[persp].data(),
-                       ftWeights_.data() + static_cast<std::size_t>(idx) * L1,
-                       psqtWeights_.data() +
-                           static_cast<std::size_t>(idx) * PsqtBuckets);
-        }
-        for (int i = 0; i < update.addedCount; ++i) {
-            const auto &c = update.added[i];
-            const int idx = featureIndex(persp, kingSq, c.sq, c.color, c.piece);
-            addFeature(dst.values[persp].data(), dst.psqt[persp].data(),
-                       ftWeights_.data() + static_cast<std::size_t>(idx) * L1,
-                       psqtWeights_.data() +
-                           static_cast<std::size_t>(idx) * PsqtBuckets);
-        }
-        dst.valid[persp] = true;
+        updatePerspective(pos.kingSq[persp], persp, src, update, dst);
     }
 }
 
@@ -459,64 +1448,15 @@ int Network::evaluateFromAccumulator(const HeuristicSearch::FastBoard &pos,
     const int opp = stm ^ 1;
     const int pieceCount = std::popcount(pos.occupancy());
     const int bucket = std::clamp((pieceCount - 1) / 4, 0, LayerStacks - 1);
-
-    // Pairwise clipped activation: 1536 -> 768 per perspective = 1536 total.
-    alignas(64) std::array<std::uint8_t, L1> transformed{};
-    const int perspectives[2] = {stm, opp};
-    for (int p = 0; p < 2; ++p) {
-        const std::int16_t *src = acc.values[perspectives[p]].data();
-        std::uint8_t *dst = transformed.data() + p * L1Half;
-        for (int j = 0; j < L1Half; ++j) {
-            const int s0 = std::clamp<int>(src[j], 0, 127);
-            const int s1 = std::clamp<int>(src[j + L1Half], 0, 127);
-            dst[j] = static_cast<std::uint8_t>((s0 * s1) >> 7);
-        }
-    }
-
     const LayerStack &stack = stacks_[bucket];
 
-    // Layer 0 (1536 -> 15 + 1 skip output).
-    alignas(64) std::array<std::int32_t, L2Padded> fc0Out{};
-    for (int i = 0; i < L2Padded; ++i) {
-        fc0Out[i] = stack.fc0Bias[i] +
-                    dotProductU8I8(transformed.data(),
-                                   stack.fc0Weight.data() + i * L1, L1);
-    }
-
-    const std::int32_t fwdOut =
-        static_cast<std::int32_t>((static_cast<std::int64_t>(fc0Out[L2]) *
-                                   (600 * OutputScale)) /
-                                  (127 * (1 << WeightScaleBits)));
-
-    // Dual activation (SqrClippedReLU || ClippedReLU) into 32 padded inputs.
-    alignas(64) std::array<std::uint8_t, L2Input> ac1{};
-    for (int i = 0; i < L2; ++i) {
-        const std::int64_t x = fc0Out[i];
-        const std::int64_t sqr = (x * x) >> (2 * WeightScaleBits + 7);
-        ac1[i] = static_cast<std::uint8_t>(std::clamp<std::int64_t>(sqr, 0, 127));
-        ac1[L2 + i] = static_cast<std::uint8_t>(
-            std::clamp<std::int32_t>(fc0Out[i] >> WeightScaleBits, 0, 127));
-    }
-    ac1[30] = 0;
-    ac1[31] = 0;
-
-    // Layer 1 (32 -> 32) + ClippedReLU.
-    alignas(64) std::array<std::uint8_t, L3> ac2{};
-    for (int i = 0; i < L3; ++i) {
-        const std::int32_t v =
-            stack.fc1Bias[i] +
-            dotProductU8I8(ac1.data(), stack.fc1Weight.data() + i * L2Input,
-                           L2Input);
-        ac2[i] = static_cast<std::uint8_t>(
-            std::clamp<std::int32_t>(v >> WeightScaleBits, 0, 127));
-    }
-
-    // Layer 2 (32 -> 1).
-    const std::int32_t fc2Out =
-        stack.fc2Bias + dotProductU8I8(ac2.data(), stack.fc2Weight.data(), L3);
+    const std::int32_t posVal = dispatchForwardNetwork(
+        acc.values[stm].data(), acc.values[opp].data(),
+        stack.fc0Bias.data(), stack.fc0WeightCol.data(),
+        stack.fc1Bias.data(), stack.fc1WeightCol.data(),
+        stack.fc2Bias, stack.fc2Weight.data());
 
     const std::int32_t psqtVal = (acc.psqt[stm][bucket] - acc.psqt[opp][bucket]) / 2;
-    const std::int32_t posVal = (fc2Out + fwdOut) / OutputScale;
     const std::int32_t internalStm = (psqtVal + posVal) / OutputScale;
 
     // Convert Stockfish internal value to centipawns and orient for White.

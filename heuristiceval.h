@@ -269,12 +269,19 @@ public:
     // not run while a search is in flight on another thread.
     static void clearSearchCache();
 
+    // Configures the shared transposition table size in megabytes (clamped to
+    // [4, 256], default 32 MB).
+    static void setTranspositionTableMegabytes(int megabytes);
+    [[nodiscard]] static int transpositionTableMegabytes();
+
     // Limits a search has to respect. Zero disables the matching limit, and
     // `shouldStop` lets a caller cancel a search from another thread; it is
     // polled while the search runs.
     struct SearchLimits {
         int maxNodes = 0;
         int maxMilliseconds = 0;
+        int softMilliseconds = 0;
+        bool singleThreaded = false;
         std::function<bool()> shouldStop;
     };
 
@@ -354,6 +361,19 @@ public:
     [[nodiscard]] static SearchResult search(const Rules &rules, int depth,
                                              int quiescenceDepth,
                                              const SearchLimits &limits);
+
+    struct ScoredRootMove {
+        Rules::Move move;
+        int centipawns = 0; // From the side-to-move's perspective.
+    };
+
+    // Scores all legal root moves in a single shallow pass (lightweight
+    // MultiPV), sorted from best to worst for the side to move.
+    [[nodiscard]] static std::vector<ScoredRootMove> scoreRootMoves(
+        const Rules &rules, int depth, int quiescenceDepth);
+    [[nodiscard]] static std::vector<ScoredRootMove> scoreRootMoves(
+        const Rules &rules, int depth, int quiescenceDepth,
+        const SearchLimits &limits);
 
     // Converts the centipawn score into a display percentage for White.
     // This is a display proxy, not a proven win probability.
