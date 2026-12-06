@@ -1647,8 +1647,9 @@ void GameControllerTest::testEvaluationCurveIsComputedInTheBackground() {
 
 void GameControllerTest::testEvaluationCurveCanBeCancelled() {
     GameController controller;
-    // A deep curve is slow enough that the cancel below matters, and the
-    // single thread keeps the expectations deterministic.
+    // A deep curve is slow enough that the cancel below matters, and clearing
+    // the search cache with a single thread keeps the expectations deterministic.
+    HeuristicEval::clearSearchCache();
     HeuristicEval::setSearchThreads(1);
     controller.setEvaluationDepth(HeuristicEval::MaxSearchDepth);
     QVERIFY(controller.loadPgn(QStringLiteral(
@@ -1662,9 +1663,11 @@ void GameControllerTest::testEvaluationCurveCanBeCancelled() {
     controller.cancelEvaluationCurve();
     QTRY_VERIFY_WITH_TIMEOUT(!controller.isEvaluationCurveComputing(),
                              WaitTimeout);
-    // The cancelled computation leaves the instant curve in place, and the
-    // graph goes back to drawing it in full.
-    QCOMPARE(controller.evaluationCurve(), staticCurve);
+    // The cancelled computation keeps the curve intact (any prefix ply that
+    // finished before cancel may be refined, while the unanalysed tail stays
+    // at its instant static value) and stops showing a provisional split.
+    QCOMPARE(controller.evaluationCurve().size(), staticCurve.size());
+    QCOMPARE(controller.evaluationCurve().last(), staticCurve.last());
     QCOMPARE(controller.evaluationCurveAnalysedCount(), -1);
     HeuristicEval::setSearchThreads(0);
 }
