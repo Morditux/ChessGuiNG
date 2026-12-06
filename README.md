@@ -1,9 +1,32 @@
 
-# ChessGui
+<p align="center">
+  <img src="assets/icons/chessgui-logo.png" alt="ChessGui Logo" width="140" />
+</p>
 
-A modern, fast, and lightweight desktop Chess GUI built with **C++20** and **Qt 6**.
+<h1 align="center">ChessGui</h1>
 
-Its headline feature is **automatic screenshot-to-FEN recognition**: give it a picture of a chessboard — a screenshot, a diagram, a web image — and the pieces are recognised and the exact position is loaded onto the board, with no FEN to type. On top of that, ChessGui offers an interactive chessboard interface, complete chess rule validation, real-time classical heuristic position evaluation, UCI chess engine integration (local processes or remote engines behind a chessgateway server), a dynamic evaluation bar, live PGN move history, and automatic OS-standard configuration management.
+<p align="center">
+  A modern, fast, and lightweight desktop Chess GUI built with <strong>C++20</strong> and <strong>Qt 6</strong>.
+</p>
+
+<p align="center">
+  <a href="https://github.com/Morditux/ChessGuiNG/actions/workflows/release.yml">
+    <img src="https://github.com/Morditux/ChessGuiNG/actions/workflows/release.yml/badge.svg" alt="Release CI" />
+  </a>
+  <a href="https://github.com/Morditux/ChessGuiNG/releases/latest">
+    <img src="https://img.shields.io/github/v/release/Morditux/ChessGuiNG?label=release" alt="Latest Release" />
+  </a>
+  <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-blue" alt="Platforms: Linux, macOS, Windows" />
+  <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white" alt="C++20" />
+  <img src="https://img.shields.io/badge/Qt-6.8%2B-41CD52?logo=qt&logoColor=white" alt="Qt 6.8+" />
+  <img src="https://img.shields.io/badge/NNUE-Stockfish%2016%20HalfKAv2__hm-orange" alt="Stockfish 16 NNUE" />
+  <img src="https://img.shields.io/badge/CTest-26%20suites-brightgreen" alt="26 CTest suites" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/license-GPL--2.0--only-lightgrey" alt="License: GPL-2.0-only" />
+  </a>
+</p>
+
+Its headline feature is **automatic screenshot-to-FEN recognition**: give it a picture of a chessboard — a screenshot, a diagram, a web image — and the pieces are recognised and the exact position is loaded onto the board, with no FEN to type. On top of that, ChessGui offers a zero-config **built-in opponent** powered by a **clean-room C++20 Stockfish 16 NNUE evaluator** and bitboard alpha-beta search, an interactive chessboard interface with position editor and variations, complete chess rule validation, UCI chess engine integration (local processes or remote engines behind a chessgateway server), a dynamic evaluation bar and game curve, live PGN move history, and automatic OS-standard configuration management.
 
 <img width="1062" height="1039" alt="image" src="https://github.com/user-attachments/assets/3f6f24f6-ee97-471f-92de-f7e4688d5849" />
 
@@ -45,11 +68,13 @@ The status line reports how the board was found (`raw` or grid-`aligned`), the d
   - Accepts a clipboard image, an image file, a dragged image, or an image URL; reports confidence and orientation feedback while retaining a manual FEN fallback.
   - Runs detection and classification in a dedicated worker thread (`VisionWorker`), so pasting or dropping a screenshot never freezes the UI; a request counter discards stale results when several images are processed in a row.
 
-- **Interactive Chessboard UI**
-  - Crisp vector rendering using third-party SVG pieces (Chessnut set).
-  - Smooth piece interaction with both click-to-move and drag-and-drop support.
-  - Visual hints for selected squares, hovered squares, and legal move destinations.
+- **Interactive Chessboard UI & Study Tools**
+  - Crisp vector rendering using third-party SVG pieces (Chessnut set), selectable board themes, and optional move animations.
+  - Smooth piece interaction with both click-to-move and drag-and-drop support, plus right-click coloured arrows and square highlights saved as standard PGN `[%cal]` / `[%csl]` annotations.
+  - Interactive **Position Editor** (`Board -> Edit position...`, `Ctrl+E`) with piece palette, castling/en-passant controls, and live FEN validation.
+  - Visual hints for selected squares, hovered squares, legal move destinations, and MultiPV engine line arrows.
   - The checked king is highlighted in red (`Board -> Highlight king in check`, `Ctrl+Shift+K`), so a position in check never depends on the `+` of the notation alone.
+  - Full variation tree (`GameTree`): exploring alternative moves keeps branches in the move tree and round-trips them cleanly through PGN.
   - Automatic board resizing with responsive aspect ratio preservation.
   - The board is a read-only view of the position: it reports move intent and is refreshed by the game controller, which owns the authoritative state.
 
@@ -59,11 +84,13 @@ The status line reports how the board was found (`raw` or grid-`aligned`), the d
   - Draw detection for threefold repetition and the fifty-move rule, claimable from the `Games -> Declare draw` menu in free play and adjudicated automatically in computer games.
   - Special moves: kingside & queenside castling, *en passant* captures, and pawn promotions (including interactive underpromotions to Queen, Rook, Bishop, or Knight with visual icons and keyboard shortcuts).
 
-- **Real-Time Heuristic Position Evaluation**
-  - Self-contained classical evaluator (`HeuristicEval`) with no external model files required.
-  - Combines material, piece-square tables, phase-tapered mobility, pawn structure (doubled, isolated, backward, supported, candidate and passed pawns), king safety (shelter, open files, storms, castling rights), threats on hanging pieces, outposts, bad bishops, connected rooks, the bishop pair and a tapered game phase; drawish opposite-coloured bishop endings are scaled down.
-  - A short alpha-beta search with a delta-pruned quiescence extension resolves immediate captures and reports mates inside a shallow horizon, then computes positional centipawn scores and a display percentage from White's perspective. The search generates moves directly into a caller buffer and mutates the position in place through `Rules::makeMove`/`unmakeMove`, so no board state is copied per node; killer and history ordering plus a lockless transposition table (keyed by the incremental Zobrist hash) prune the tree without changing the returned value. Late-move reductions and horizon futility pruning cut it further; they can shorten a forced-mate line, so a parallel search trades a little exactness for speed. The root moves are searched across a persistent worker pool for depth 3 and above, and from depth 4 the search deepens iteratively with aspiration windows around the previous score (all cappable with `CHESSGUI_EVAL_THREADS`); the live evaluation and the whole-game curve use depth 2.
-  - Automatically updates on each legal move.
+- **Built-in Opponent & Stockfish 16 NNUE Evaluation**
+  - Play against the computer immediately with **no external UCI engine required** (`Games -> Play against computer`, `Ctrl+Shift+N`): choose between any connected UCI engine and the built-in **ChessGui** opponent (`BuiltinEngineWorker`) with four difficulty presets (*Beginner*, *Intermediate*, *Club*, and *Strong*), clock-aware time management, and Crafty opening-book support.
+  - Clean-room C++20 **Stockfish 16 `HalfKAv2_hm` NNUE** reader and incremental evaluator (`Nnue::Network`), supporting LEB128-compressed networks (`nn-5af11540bbfe.nnue`, CC0 1.0), AVX2 / NEON SIMD acceleration, and a per-ply incremental accumulator stack in `HeuristicSearch`.
+  - Automatically downloaded and SHA-256 verified at CMake configure time (`-DCHESSGUI_DOWNLOAD_NNUE=ON`), with seamless fallback to the self-contained classical evaluator (`HeuristicEval`) when offline or disabled.
+  - Fast C++20 bitboard board state (`FastBoard`) with Hyperbola Quintessence sliding attacks, bitboard SEE, KPK bitbase, and alpha-beta search (iterative deepening, aspiration windows, lockless transposition table, null-move pruning, LMR, futility pruning, delta-pruned quiescence, and root-level multi-threading).
+  - Classical evaluator (`HeuristicEval`) combines tapered MG/EG piece-square tables, shaped mobility, pawn structure, non-linear king danger, space, outposts, bad bishops, connected rooks, and endgame scaling — with live weight tuning via `EvalParamsDialog` and an explainable breakdown tooltip on the evaluation bar.
+  - Automatically updates on each legal move and computes the whole-game evaluation curve in the background (`CurveWorker`).
 
 - **External UCI Chess Engine Integration**
   - Connect to any UCI-compatible chess engine (Stockfish, Komodo, etc.) via asynchronous process communication (`UciEngine`).
@@ -132,15 +159,24 @@ ChessGui/
 ├── auditreports.h / .cpp          # Enriched game-analysis report data and the accuracy formula
 ├── analysisreportdialog.h / .cpp  # Game-analysis report dialog (accuracy, mistakes, flagged moves)
 ├── computergamedialog.h / .cpp    # New-game PGN and time-control dialog
-├── computergamesettings.h / .cpp  # ComputerGameSettings struct shared by dialog and controller
+├── computergamesettings.h / .cpp  # ComputerGameSettings struct and built-in difficulty presets
+├── builtinengineworker.h / .cpp   # Dedicated QThread worker for the built-in opponent
 ├── chessboard.h / .cpp            # Chessboard widget (SVG rendering & input handling)
 ├── chessboard.ui                  # Qt Designer UI form for ChessBoard
+├── positioneditordialog.h / .cpp  # Interactive position editor dialog (board setup & FEN)
 ├── promotiondialog.h / .cpp       # Pawn promotion piece selection dialog (Queen, Rook, Bishop, Knight)
 ├── rules.h / .cpp                 # Standalone chess rules & move validation engine
+├── gametree.h / .cpp              # Move tree supporting game variations and PGN round-trip
 ├── pgnfile.h / .cpp                # PGN game splitting, tag pairs and game replacement
 ├── pgnannotations.h / .cpp         # [%csl] / [%cal] visual annotation encoding and decoding
 ├── pgnselectdialog.h / .cpp        # Game selection dialog for multi-game PGN files
+├── fastboard.h / .cpp             # C++20 bitboard representation for evaluation and search
 ├── heuristiceval.h / .cpp         # Self-contained classical position evaluator
+├── heuristicsearch.h / .cpp       # Alpha-beta search, TT, quiescence, and NNUE accumulator stack
+├── kpkbitbase.h / .cpp            # Exact KPK endgame bitbase
+├── nnue.h / .cpp                  # Clean-room Stockfish 16 HalfKAv2_hm NNUE reader & evaluator
+├── evalparamsdialog.h / .cpp      # Classical evaluator weight tuning dialog
+├── curveworker.h / .cpp           # Background worker for whole-game evaluation curve
 ├── evaluationbar.h / .cpp         # Vertical evaluation bar widget
 ├── evaluationgraph.h / .cpp       # Whole-game evaluation curve above the move list
 ├── movelistwidget.h / .cpp        # Move list table (move number, White, Black)
@@ -162,7 +198,8 @@ ChessGui/
 ├── engineoutputwidget.h / .cpp    # UCI engine analysis output, limits and control widget
 ├── pieces.qrc                     # Qt Resource file embedding SVGs
 ├── assets/
-│   ├── icons/chessgui.png         # Generated modern application icon
+│   ├── icons/chessgui-logo.png    # Application logo
+│   ├── icons/chessgui.png         # Desktop launcher icon
 │   ├── icons/toolbar-*.svg        # First-party toolbar and board icons
 │   ├── models/chess-tiles-v2.onnx  # Screenshot tile-classification model
 │   ├── books/book.bin              # Crafty opening book
@@ -175,6 +212,10 @@ ChessGui/
 ├── tests/
 │   ├── rules_test.cpp             # Unit tests for Rules, FEN, SAN, PGN, and the new-game dialog
 │   ├── heuristiceval_test.cpp     # Unit tests for heuristic evaluation
+│   ├── nnue_test.cpp              # Unit tests for Stockfish 16 NNUE reader & incremental evaluator
+│   ├── evalparamsdialog_test.cpp  # Unit tests for evaluator weight dialog
+│   ├── gametree_test.cpp          # Unit tests for variation tree and PGN round-trip
+│   ├── positioneditordialog_test.cpp # Unit tests for the position editor dialog
 │   ├── evaluationbar_test.cpp     # Unit tests for EvaluationBar widget
 │   ├── evaluationgraph_test.cpp   # Unit tests for the evaluation curve widget
 │   ├── movelistwidget_test.cpp    # Unit tests for the move list table
@@ -241,6 +282,8 @@ cmake -S . -B build
 cmake --build build --parallel
 ```
 
+During configure, CMake automatically downloads the CC0 1.0 Stockfish 16 NNUE network (`nn-5af11540bbfe.nnue`, ~39 MB, SHA-256 verified) into `build/model/`. For offline builds, pass `-DCHESSGUI_DOWNLOAD_NNUE=OFF` (classical heuristic fallback) or point to a local file with `-DCHESSGUI_NNUE_FILE=/path/to/nn-5af11540bbfe.nnue`.
+
 ### 2. Run the Application
 
 Launch the desktop interface:
@@ -276,10 +319,10 @@ icon, the GPL-2.0 license, and the runtime Qt dependencies detected by CPack.
 
 ## Downloads
 
-The latest successful Windows x64 portable build is published automatically by
-the Windows release workflow:
+Pre-built packages for **Windows x64**, **macOS ARM64**, and **Linux x64** (portable archive & AppImage) are published automatically by the multi-OS release workflow:
 
-[Download ChessGui for Windows x64](https://github.com/Morditux/ChessGuiNG/releases/download/windows-latest/ChessGui-windows-x64.zip)
+- [Latest Releases on GitHub](https://github.com/Morditux/ChessGuiNG/releases/latest)
+- [Download ChessGui for Windows x64](https://github.com/Morditux/ChessGuiNG/releases/download/windows-latest/ChessGui-windows-x64.zip)
 
 ## Running Tests
 
@@ -297,6 +340,10 @@ Or run individual test suites directly:
 ./build/RulesTest
 ./build/PgnFileTest
 ./build/HeuristicEvalTest
+./build/NnueTest
+./build/EvalParamsDialogTest
+./build/GameTreeTest
+./build/PositionEditorDialogTest
 ./build/EvaluationBarTest
 ./build/EvaluationGraphTest
 ./build/MoveListWidgetTest
@@ -322,6 +369,8 @@ Or run individual test suites directly:
 
 - **`RulesTest`**: Validates starting/midgame/endgame FEN parsing, invalid FEN detection, FEN round-trip generation, SAN move parsing with disambiguation/promotions/castling, PGN file/string parsing, the computer-game dialog (time control, Fischer increment and custom cadence selection, `TimeControl` PGN tag formatting), MainWindow FEN paste / PGN loading, dragging a `.pgn` file onto the window, and perft node counts that pin the search's move generator and make/unmake pair (castling, en passant, promotions, checks).
 - **`HeuristicEvalTest`**: Validates balanced opening evaluation, colour symmetry, reference positions, insufficient material (including two knights), centipawn-to-display-percentage formulas, passed, blocked and supported pawns, pawns on the seventh rank, piece advantage, hanging pieces, outposts, bad bishops, connected rooks, castling rights, opposite-coloured bishop scaling, Fool's Mate, Scholar's Mate, pawn-shelter rewards for castled kings, check penalty for the side to move, drawn single-minor endgames, and the short search (mate in one, free captures and dead drawn positions).
+- **`NnueTest`**: Validates rejection of invalid `.nnue` files, LEB128 loading and reference position evaluation on `nn-5af11540bbfe.nnue`, exact colour symmetry, bit-for-bit equivalence between incremental accumulator updates and full refreshes (including captures, en passant, castling, promotions, and king mirror crossings), and search integration with an active NNUE network.
+- **`GameTreeTest` / `PositionEditorDialogTest` / `EvalParamsDialogTest`**: Validate variation tree editing and PGN round-trip, interactive board setup and FEN validation, and classical evaluator weight tuning.
 - **`EvaluationBarTest`**: Validates evaluation bar property clamping, color customisation, signal emission, size constraints, and offscreen widget rendering.
 - **`EvaluationGraphTest`**: Validates the whole-game curve (point mapping, audit markers, cursor handling, and click-to-navigate).
 - **`MoveListWidgetTest`**: Validates move-pair rendering, current-move highlighting, audit annotations, and keyboard navigation.
@@ -356,3 +405,4 @@ see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the Chessnut
 
 - **Chess Pieces**: The SVG piece icons are from the [Chessnut](https://github.com/lichess-org/lila/tree/master/public/piece/chessnut) set by Alexis Luengas, licensed under the [Apache License 2.0](assets/pieces/LICENSE-2.0.txt).
 - **Screenshot recognition**: The board detector and `chess-tiles-v2.onnx` model are adapted from [Fenshot](https://github.com/scoriiu/fenshot) and the MIT-licensed [tensorflow_chessbot](https://github.com/Elucidation/tensorflow_chessbot). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **NNUE network**: The optional `nn-5af11540bbfe.nnue` Stockfish 16 network downloaded via CMake is released under the [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) public domain dedication. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
