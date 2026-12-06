@@ -1566,18 +1566,22 @@ private:
                 return;
             }
             seenGeneration = generation_;
-            const std::function<void(int)> *job = job_;
-            const int count = jobCount_;
             lock.unlock();
 
             while (true) {
                 int index;
+                // Re-read the job pointer for every iteration instead of
+                // caching it across the unlock: a worker can be preempted here
+                // and a new run() can start (and finish) in the meantime, which
+                // would leave a cached pointer dangling.
+                const std::function<void(int)> *job;
                 {
                     std::lock_guard<std::mutex> guard(mutex_);
-                    if (next_ >= count) {
+                    if (next_ >= jobCount_) {
                         break;
                     }
                     index = next_++;
+                    job = job_;
                 }
                 (*job)(index);
 
@@ -2033,9 +2037,16 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
         helperControl = &smpControl;
     }
 
+    // The main search mutates the board it searches on, so every root board
+    // user works on an immutable snapshot: helpers copy it, and the main worker
+    // searches its own copy. Otherwise a helper could copy the root board while
+    // the main worker is mid-move, applying moves to an inconsistent position.
+    const FastBoard rootSnapshot = rootBoard;
+
     auto runMainSearch = [&](bool withHelpers) -> std::pair<int, FastMove> {
+        FastBoard mainBoard = rootSnapshot;
         SearchState mainState;
-        initSearchState(mainState, rootBoard, preRootKeys, depth, table,
+        initSearchState(mainState, mainBoard, preRootKeys, depth, table,
                         tableMask, ttGen,
                         withHelpers ? &smpControl : control,
                         activeNnue.get(), clearEpoch);
@@ -2067,7 +2078,7 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                         }
                     }
                 }
-                rootRes = searchRootIteration(rootBoard, legalMoves, moveCount,
+                rootRes = searchRootIteration(mainBoard, legalMoves, moveCount,
                                               iteration, quiescenceDepth, alpha,
                                               beta, mainState);
                 if (rootRes.aborted) {
@@ -2176,7 +2187,7 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                 return;
             }
 
-            FastBoard helperBoard = rootBoard;
+            FastBoard helperBoard = rootSnapshot;
             FastMove helperMoves[MaxMoves];
             std::memcpy(helperMoves, legalMoves,
                         sizeof(FastMove) * static_cast<std::size_t>(moveCount));
