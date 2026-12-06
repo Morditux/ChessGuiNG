@@ -1668,7 +1668,13 @@ void GameControllerTest::testEvaluationCurveCanBeCancelled() {
     // finished before cancel may be refined, while the unanalysed tail stays
     // at its instant static value) and stops showing a provisional split.
     QCOMPARE(controller.evaluationCurve().size(), staticCurve.size());
-    QCOMPARE(controller.evaluationCurve().last(), staticCurve.last());
+    // loadPgn() also queues a position evaluation for moveCursor_ (the last
+    // ply), which keeps refining evaluationCurve().last() after the curve
+    // computation is cancelled. Check the ply just before it instead: it is
+    // part of the unanalysed tail and must keep its instant static value.
+    QVERIFY(staticCurve.size() >= 2);
+    QCOMPARE(controller.evaluationCurve().at(staticCurve.size() - 2),
+             staticCurve.at(staticCurve.size() - 2));
     QCOMPARE(controller.evaluationCurveAnalysedCount(), -1);
     HeuristicEval::setSearchThreads(0);
 }
