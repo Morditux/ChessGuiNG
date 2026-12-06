@@ -186,8 +186,8 @@ struct MagicTables {
     std::array<Bitboard, 107648> table{};
 };
 
-extern const AttackTables g_attackTables;
-extern const MagicTables g_magicTables;
+extern const AttackTables &g_attackTables;
+extern const MagicTables &g_magicTables;
 
 [[nodiscard]] inline const AttackTables &attackTables() {
     return g_attackTables;

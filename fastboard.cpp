@@ -147,8 +147,7 @@ constexpr std::array<Bitboard, 64> BishopMagics = {
     0x0104000012a02200ULL, 0x0200881003300100ULL, 0x0140400202840100ULL, 0x0402020801010201ULL,
 };
 
-AttackTables buildAttackTables() {
-    AttackTables t;
+void buildAttackTables(AttackTables &t) {
     constexpr int knightDr[8] = {-2, -2, -1, -1, 1, 1, 2, 2};
     constexpr int knightDc[8] = {-1, 1, -2, 2, -2, 2, -1, 1};
     constexpr int kingDr[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
@@ -240,11 +239,9 @@ AttackTables buildAttackTables() {
         }
     }
 
-    return t;
 }
 
-MagicTables buildMagicTables() {
-    MagicTables mt;
+void buildMagicTables(MagicTables &mt) {
     std::size_t offset = 0;
 
     for (int sq = 0; sq < 64; ++sq) {
@@ -283,7 +280,6 @@ MagicTables buildMagicTables() {
         offset += static_cast<std::size_t>(size);
     }
 
-    return mt;
 }
 
 inline bool isCountedPiece(FastPiece pt) {
@@ -314,8 +310,33 @@ void emitPawnMove(FastMove *&out, int from, int to, bool promotion) {
 
 } // namespace
 
-const AttackTables g_attackTables = buildAttackTables();
-const MagicTables g_magicTables = buildMagicTables();
+// Build the tables in place in static storage. Returning these (841 KiB for the
+// magic table) by value risks a large stack temporary on static initialisation,
+// and the magic entries store pointers into the table they belong to.
+namespace {
+struct AttackTablesStorage {
+    AttackTables tables;
+    AttackTablesStorage() { buildAttackTables(tables); }
+};
+
+struct MagicTablesStorage {
+    MagicTables tables;
+    MagicTablesStorage() { buildMagicTables(tables); }
+};
+} // namespace
+
+const AttackTables &attackTablesInstance() {
+    static const AttackTablesStorage storage;
+    return storage.tables;
+}
+
+const MagicTables &magicTablesInstance() {
+    static const MagicTablesStorage storage;
+    return storage.tables;
+}
+
+const AttackTables &g_attackTables = attackTablesInstance();
+const MagicTables &g_magicTables = magicTablesInstance();
 
 FastBoard FastBoard::fromRules(const Rules &rules) {
     FastBoard pos;
