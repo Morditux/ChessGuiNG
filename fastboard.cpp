@@ -1,8 +1,10 @@
 #include "fastboard.h"
-#include "heuristiceval.h"
 
 #include <algorithm>
 #include <limits>
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
+#include <cpuid.h>
+#endif
 
 namespace HeuristicSearch {
 
@@ -203,6 +205,8 @@ void buildAttackTables(AttackTables &t) {
         }
         t.diagLine[sq] = diag;
         t.antiDiagLine[sq] = anti;
+        t.pseudoBishop[sq] = slidingRay(sq, 0, true);
+        t.pseudoRook[sq] = slidingRay(sq, 0, false);
     }
 
     for (int sq1 = 0; sq1 < 64; ++sq1) {
@@ -255,7 +259,11 @@ void buildMagicTables(MagicTables &mt) {
 
         Bitboard sub = 0;
         for (int i = 0; i < size; ++i) {
+#if defined(CHESSGUI_FASTBOARD_PEXT)
+            const std::size_t idx = static_cast<std::size_t>(_pext_u64(sub, mask));
+#else
             const std::size_t idx = static_cast<std::size_t>((sub * magic) >> shift);
+#endif
             base[idx] = slidingRay(sq, sub, false);
             sub = (sub - mask) & mask;
         }
@@ -273,7 +281,11 @@ void buildMagicTables(MagicTables &mt) {
 
         Bitboard sub = 0;
         for (int i = 0; i < size; ++i) {
+#if defined(CHESSGUI_FASTBOARD_PEXT)
+            const std::size_t idx = static_cast<std::size_t>(_pext_u64(sub, mask));
+#else
             const std::size_t idx = static_cast<std::size_t>((sub * magic) >> shift);
+#endif
             base[idx] = slidingRay(sq, sub, true);
             sub = (sub - mask) & mask;
         }
@@ -284,17 +296,6 @@ void buildMagicTables(MagicTables &mt) {
 
 inline bool isCountedPiece(FastPiece pt) {
     return pt >= Knight && pt <= Queen;
-}
-
-inline int pieceTypeValue(FastPiece pt) {
-    switch (pt) {
-    case Pawn:   return HeuristicEval::pieceValue(Rules::PieceType::Pawn);
-    case Knight: return HeuristicEval::pieceValue(Rules::PieceType::Knight);
-    case Bishop: return HeuristicEval::pieceValue(Rules::PieceType::Bishop);
-    case Rook:   return HeuristicEval::pieceValue(Rules::PieceType::Rook);
-    case Queen:  return HeuristicEval::pieceValue(Rules::PieceType::Queen);
-    default:     return 0;
-    }
 }
 
 void emitPawnMove(FastMove *&out, int from, int to, bool promotion) {
@@ -337,6 +338,52 @@ const MagicTables &magicTablesInstance() {
 
 const AttackTables &g_attackTables = attackTablesInstance();
 const MagicTables &g_magicTables = magicTablesInstance();
+
+bool hasFastBmi2Pext() {
+#if defined(__x86_64__) || defined(_M_X64)
+    auto cpuidLeaf = [](uint32_t leaf, uint32_t subleaf, uint32_t &eax,
+                        uint32_t &ebx, uint32_t &ecx, uint32_t &edx) {
+#ifdef _MSC_VER
+        int regs[4] = {};
+        __cpuidex(regs, static_cast<int>(leaf), static_cast<int>(subleaf));
+        eax = static_cast<uint32_t>(regs[0]);
+        ebx = static_cast<uint32_t>(regs[1]);
+        ecx = static_cast<uint32_t>(regs[2]);
+        edx = static_cast<uint32_t>(regs[3]);
+#else
+        __cpuid_count(leaf, subleaf, eax, ebx, ecx, edx);
+#endif
+    };
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    cpuidLeaf(0, 0, eax, ebx, ecx, edx);
+    const uint32_t maxLeaf = eax;
+    const bool isIntel = (ebx == 0x756E6547u && edx == 0x49656E69u &&
+                          ecx == 0x6C65746Eu); // "GenuineIntel"
+    const bool isAmd = (ebx == 0x68747541u && edx == 0x69746E65u &&
+                        ecx == 0x444D4163u); // "AuthenticAMD"
+    if (maxLeaf < 7) {
+        return false;
+    }
+    cpuidLeaf(7, 0, eax, ebx, ecx, edx);
+    if ((ebx & (1u << 8)) == 0) {
+        return false; // No BMI2
+    }
+    if (isIntel) {
+        return true; // Haswell+ all have fast hardware PEXT.
+    }
+    if (isAmd) {
+        cpuidLeaf(1, 0, eax, ebx, ecx, edx);
+        const uint32_t baseFamily = (eax >> 8) & 0xFu;
+        const uint32_t extFamily = (eax >> 20) & 0xFFu;
+        const uint32_t family =
+            baseFamily == 0xFu ? (baseFamily + extFamily) : baseFamily;
+        return family >= 0x19u; // Zen 3+ (excludes slow microcoded Zen 1/2 0x17).
+    }
+    return false;
+#else
+    return false;
+#endif
+}
 
 FastBoard FastBoard::fromRules(const Rules &rules) {
     FastBoard pos;
@@ -428,21 +475,51 @@ void FastBoard::recomputeHashes() {
     }
 }
 
-quint64 FastBoard::repetitionHash() const {
-    if (epSquare < 0) {
-        return hash;
+bool FastBoard::isEnPassantLegal(int from) const {
+    const FastColor us = static_cast<FastColor>(sideToMove);
+    const int kSq = kingSq[us];
+    if (kSq >= 64) {
+        return true;
     }
+    const FastColor them = oppositeColor(us);
+    const int to = epSquare;
+    const int capSq = to + (us == White ? 8 : -8);
+    const Bitboard occAfter =
+        (occupancy() ^ squareBB(from) ^ squareBB(capSq)) | squareBB(to);
+    const Bitboard themBB = byColor[them];
+    const Bitboard queens = byType[Queen];
+    if ((g_attackTables.pawn[us][kSq] & themBB & byType[Pawn] &
+         ~squareBB(capSq)) != 0) {
+        return false;
+    }
+    if ((g_attackTables.knight[kSq] & themBB & byType[Knight]) != 0) {
+        return false;
+    }
+    if ((g_attackTables.king[kSq] & themBB & byType[King]) != 0) {
+        return false;
+    }
+    const Bitboard diagSliders = themBB & (byType[Bishop] | queens);
+    if ((g_attackTables.pseudoBishop[kSq] & diagSliders) != 0 &&
+        (bishopAttacks(kSq, occAfter) & diagSliders) != 0) {
+        return false;
+    }
+    const Bitboard orthoSliders = themBB & (byType[Rook] | queens);
+    if ((g_attackTables.pseudoRook[kSq] & orthoSliders) != 0 &&
+        (rookAttacks(kSq, occAfter) & orthoSliders) != 0) {
+        return false;
+    }
+    return true;
+}
+
+quint64 FastBoard::repetitionHashWithEp() const {
     const FastColor us = static_cast<FastColor>(sideToMove);
     const FastColor them = oppositeColor(us);
     Bitboard epAttackers =
         g_attackTables.pawn[them][epSquare] & pieces(us, Pawn);
-    if (epAttackers != 0) {
-        const CheckState cs = computeCheckState();
-        while (epAttackers != 0) {
-            const int from = popLsb(epAttackers);
-            if (isLegalMove(makeFastMove(from, epSquare), cs)) {
-                return hash;
-            }
+    while (epAttackers != 0) {
+        const int from = popLsb(epAttackers);
+        if (isEnPassantLegal(from)) {
+            return hash;
         }
     }
     return hash ^ FastZobrist.enPassantFile[epSquare & 7];
@@ -460,13 +537,78 @@ bool FastBoard::isSquareAttackedOcc(int sq, FastColor by, Bitboard occ) const {
         return true;
     }
     const Bitboard queens = byType[Queen];
-    if ((bishopAttacks(sq, occ) & themBB & (byType[Bishop] | queens)) != 0) {
+    const Bitboard diagSliders = themBB & (byType[Bishop] | queens);
+    if ((g_attackTables.pseudoBishop[sq] & diagSliders) != 0 &&
+        (bishopAttacks(sq, occ) & diagSliders) != 0) {
         return true;
     }
-    if ((rookAttacks(sq, occ) & themBB & (byType[Rook] | queens)) != 0) {
+    const Bitboard orthoSliders = themBB & (byType[Rook] | queens);
+    if ((g_attackTables.pseudoRook[sq] & orthoSliders) != 0 &&
+        (rookAttacks(sq, occ) & orthoSliders) != 0) {
         return true;
     }
     return false;
+}
+
+Bitboard FastBoard::computeCheckers() const {
+    const FastColor us = static_cast<FastColor>(sideToMove);
+    const int kSq = kingSq[us];
+    if (kSq >= 64) {
+        return 0;
+    }
+    const FastColor them = oppositeColor(us);
+    const Bitboard themBB = byColor[them];
+
+    Bitboard checkers =
+        (g_attackTables.pawn[us][kSq] & themBB & byType[Pawn]) |
+        (g_attackTables.knight[kSq] & themBB & byType[Knight]);
+
+    const Bitboard queens = byType[Queen];
+    const Bitboard diagSliders = themBB & (byType[Bishop] | queens);
+    const Bitboard orthoSliders = themBB & (byType[Rook] | queens);
+    const bool maybeDiag = (g_attackTables.pseudoBishop[kSq] & diagSliders) != 0;
+    const bool maybeOrtho = (g_attackTables.pseudoRook[kSq] & orthoSliders) != 0;
+    if (maybeDiag || maybeOrtho) {
+        const Bitboard occ = occupancy();
+        if (maybeDiag) {
+            checkers |= bishopAttacks(kSq, occ) & diagSliders;
+        }
+        if (maybeOrtho) {
+            checkers |= rookAttacks(kSq, occ) & orthoSliders;
+        }
+    }
+    return checkers;
+}
+
+Bitboard FastBoard::computePinned(Bitboard checkers) const {
+    const FastColor us = static_cast<FastColor>(sideToMove);
+    const int kSq = kingSq[us];
+    if (kSq >= 64) {
+        return 0;
+    }
+    const FastColor them = oppositeColor(us);
+    const Bitboard themBB = byColor[them];
+    const Bitboard queens = byType[Queen];
+    Bitboard snipers =
+        (((g_attackTables.pseudoBishop[kSq] & (byType[Bishop] | queens)) |
+          (g_attackTables.pseudoRook[kSq] & (byType[Rook] | queens))) &
+         themBB) &
+        ~checkers;
+    if (snipers == 0) {
+        return 0;
+    }
+
+    const Bitboard occ = occupancy();
+    const Bitboard ourBB = byColor[us];
+    Bitboard pinned = 0;
+    while (snipers != 0) {
+        const int sniperSq = popLsb(snipers);
+        const Bitboard blockers = g_attackTables.betweenBB[kSq][sniperSq] & occ;
+        if ((blockers & (blockers - 1)) == 0) {
+            pinned |= blockers & ourBB;
+        }
+    }
+    return pinned;
 }
 
 CheckState FastBoard::computeCheckState() const {
@@ -486,8 +628,8 @@ CheckState FastBoard::computeCheckState() const {
 
     const Bitboard queens = byType[Queen];
     Bitboard snipers =
-        ((bishopAttacks(kSq, 0) & (byType[Bishop] | queens)) |
-         (rookAttacks(kSq, 0) & (byType[Rook] | queens))) &
+        ((g_attackTables.pseudoBishop[kSq] & (byType[Bishop] | queens)) |
+         (g_attackTables.pseudoRook[kSq] & (byType[Rook] | queens))) &
         themBB;
 
     while (snipers != 0) {
@@ -561,11 +703,16 @@ bool FastBoard::isPseudoLegalMove(FastMove move) const {
     case Knight:
         return (g_attackTables.knight[from] & toBit) != 0;
     case Bishop:
-        return (bishopAttacks(from, occ) & toBit) != 0;
+        return (g_attackTables.pseudoBishop[from] & toBit) != 0 &&
+               (g_attackTables.betweenBB[from][to] & occ) == 0;
     case Rook:
-        return (rookAttacks(from, occ) & toBit) != 0;
+        return (g_attackTables.pseudoRook[from] & toBit) != 0 &&
+               (g_attackTables.betweenBB[from][to] & occ) == 0;
     case Queen:
-        return (queenAttacks(from, occ) & toBit) != 0;
+        return ((g_attackTables.pseudoBishop[from] |
+                 g_attackTables.pseudoRook[from]) &
+                toBit) != 0 &&
+               (g_attackTables.betweenBB[from][to] & occ) == 0;
     case King:
         if ((g_attackTables.king[from] & toBit) != 0) {
             return true;
@@ -602,36 +749,8 @@ bool FastBoard::isLegalMove(FastMove move, const CheckState &cs) const {
     const FastColor us = static_cast<FastColor>(sideToMove);
     const FastColor them = oppositeColor(us);
     const int kSq = kingSq[us];
-    const FastPiece pt = pieceByteType(board[from]);
-
-    if (pt == Pawn && to == epSquare) {
-        if (kSq >= 64) {
-            return true;
-        }
-        const int capSq = to + (us == White ? 8 : -8);
-        const Bitboard occAfter =
-            (occupancy() ^ squareBB(from) ^ squareBB(capSq)) | squareBB(to);
-        const Bitboard themBB = byColor[them];
-        const Bitboard queens = byType[Queen];
-        if ((g_attackTables.pawn[us][kSq] & themBB & byType[Pawn] &
-             ~squareBB(capSq)) != 0) {
-            return false;
-        }
-        if ((g_attackTables.knight[kSq] & themBB & byType[Knight]) != 0) {
-            return false;
-        }
-        if ((g_attackTables.king[kSq] & themBB & byType[King]) != 0) {
-            return false;
-        }
-        if ((bishopAttacks(kSq, occAfter) & themBB &
-             (byType[Bishop] | queens)) != 0) {
-            return false;
-        }
-        if ((rookAttacks(kSq, occAfter) & themBB &
-             (byType[Rook] | queens)) != 0) {
-            return false;
-        }
-        return true;
+    if (to == epSquare && pieceByteType(board[from]) == Pawn) {
+        return isEnPassantLegal(from);
     }
 
     if (from == kSq) {
@@ -672,6 +791,7 @@ bool FastBoard::givesCheck(FastMove move) const {
     const FastPiece promo = movePromo(move);
     const FastPiece landPt = (promo != NoPiece) ? promo : movedPt;
     const Bitboard occ = occupancy();
+    const Bitboard fromBit = squareBB(from);
     const Bitboard toBit = squareBB(to);
 
     // 1. Direct check from the landing square.
@@ -687,17 +807,22 @@ bool FastBoard::givesCheck(FastMove move) const {
         }
         break;
     case Bishop:
-        if ((bishopAttacks(enemyKSq, occ ^ squareBB(from)) & toBit) != 0) {
+        if ((g_attackTables.pseudoBishop[enemyKSq] & toBit) != 0 &&
+            (g_attackTables.betweenBB[enemyKSq][to] & (occ ^ fromBit)) == 0) {
             return true;
         }
         break;
     case Rook:
-        if ((rookAttacks(enemyKSq, occ ^ squareBB(from)) & toBit) != 0) {
+        if ((g_attackTables.pseudoRook[enemyKSq] & toBit) != 0 &&
+            (g_attackTables.betweenBB[enemyKSq][to] & (occ ^ fromBit)) == 0) {
             return true;
         }
         break;
     case Queen:
-        if ((queenAttacks(enemyKSq, occ ^ squareBB(from)) & toBit) != 0) {
+        if (((g_attackTables.pseudoBishop[enemyKSq] |
+              g_attackTables.pseudoRook[enemyKSq]) &
+             toBit) != 0 &&
+            (g_attackTables.betweenBB[enemyKSq][to] & (occ ^ fromBit)) == 0) {
             return true;
         }
         break;
@@ -713,20 +838,33 @@ bool FastBoard::givesCheck(FastMove move) const {
     const Bitboard ourDiag = ourBB & (byType[Bishop] | queens);
     const Bitboard ourOrtho = ourBB & (byType[Rook] | queens);
 
-    if ((g_attackTables.lineBB[enemyKSq][from] & toBit) == 0) {
-        const Bitboard occAfter = (occ ^ squareBB(from)) | toBit;
-        if ((bishopAttacks(enemyKSq, occAfter) & ourDiag & ~squareBB(from)) != 0 ||
-            (rookAttacks(enemyKSq, occAfter) & ourOrtho & ~squareBB(from)) != 0) {
-            return true;
+    const Bitboard diagRay = g_attackTables.pseudoBishop[enemyKSq];
+    const Bitboard orthoRay = g_attackTables.pseudoRook[enemyKSq];
+    if (((diagRay | orthoRay) & fromBit) != 0 &&
+        (g_attackTables.lineBB[enemyKSq][from] & toBit) == 0) {
+        const Bitboard occAfter = (occ ^ fromBit) | toBit;
+        if ((diagRay & fromBit) != 0) {
+            const Bitboard diagCand = ourDiag & ~fromBit;
+            if ((diagRay & diagCand) != 0 &&
+                (bishopAttacks(enemyKSq, occAfter) & diagCand) != 0) {
+                return true;
+            }
+        } else {
+            const Bitboard orthoCand = ourOrtho & ~fromBit;
+            if ((orthoRay & orthoCand) != 0 &&
+                (rookAttacks(enemyKSq, occAfter) & orthoCand) != 0) {
+                return true;
+            }
         }
     }
 
     if (movedPt == Pawn && to == epSquare) {
         const int capSq = to + (us == White ? 8 : -8);
-        const Bitboard occAfter =
-            (occ ^ squareBB(from) ^ squareBB(capSq)) | toBit;
-        if ((bishopAttacks(enemyKSq, occAfter) & ourDiag) != 0 ||
-            (rookAttacks(enemyKSq, occAfter) & ourOrtho) != 0) {
+        const Bitboard occAfter = (occ ^ fromBit ^ squareBB(capSq)) | toBit;
+        if (((g_attackTables.pseudoBishop[enemyKSq] & ourDiag) != 0 &&
+             (bishopAttacks(enemyKSq, occAfter) & ourDiag) != 0) ||
+            ((g_attackTables.pseudoRook[enemyKSq] & ourOrtho) != 0 &&
+             (rookAttacks(enemyKSq, occAfter) & ourOrtho) != 0)) {
             return true;
         }
     }
@@ -734,8 +872,10 @@ bool FastBoard::givesCheck(FastMove move) const {
     // 3. Castling rook check.
     if (movedPt == King && std::abs((to & 7) - (from & 7)) == 2) {
         const int rookTo = (from & 56) + ((to & 7) > (from & 7) ? 5 : 3);
-        const Bitboard occAfter = (occ ^ squareBB(from)) | toBit;
-        if ((rookAttacks(enemyKSq, occAfter) & squareBB(rookTo)) != 0) {
+        const Bitboard rookToBit = squareBB(rookTo);
+        if ((g_attackTables.pseudoRook[enemyKSq] & rookToBit) != 0 &&
+            (g_attackTables.betweenBB[enemyKSq][rookTo] &
+             ((occ ^ fromBit) | toBit)) == 0) {
             return true;
         }
     }
@@ -756,15 +896,13 @@ int FastBoard::generatePseudoLegalMoves(FastMove *moves) const {
     const Bitboard ourPawns = pieces(us, Pawn);
     if (ourPawns != 0) {
         const Bitboard promoRank = us == White ? Rank8 : Rank1;
-        const Bitboard doubleSourceRank = us == White ? Rank2 : Rank7;
         const int forward = us == White ? -8 : 8;
 
         Bitboard singlePush =
             (us == White ? (ourPawns >> 8) : (ourPawns << 8)) & empty;
         Bitboard doublePush =
-            (us == White
-                 ? (((ourPawns & doubleSourceRank) >> 8) & empty) >> 8
-                 : (((ourPawns & doubleSourceRank) << 8) & empty) << 8) &
+            (us == White ? ((singlePush & Rank3) >> 8)
+                         : ((singlePush & Rank6) << 8)) &
             empty;
 
         Bitboard promoPushes = singlePush & promoRank;
@@ -1002,15 +1140,13 @@ int FastBoard::generateQuietMoves(FastMove *moves) const {
     const Bitboard ourPawns = pieces(us, Pawn);
     if (ourPawns != 0) {
         const Bitboard promoRank = us == White ? Rank8 : Rank1;
-        const Bitboard doubleSourceRank = us == White ? Rank2 : Rank7;
         const int forward = us == White ? -8 : 8;
 
         Bitboard singlePush =
             (us == White ? (ourPawns >> 8) : (ourPawns << 8)) & empty;
         Bitboard doublePush =
-            (us == White
-                 ? (((ourPawns & doubleSourceRank) >> 8) & empty) >> 8
-                 : (((ourPawns & doubleSourceRank) << 8) & empty) << 8) &
+            (us == White ? ((singlePush & Rank3) >> 8)
+                         : ((singlePush & Rank6) << 8)) &
             empty;
         singlePush &= ~promoRank;
 
@@ -1096,6 +1232,140 @@ int FastBoard::generateQuietMoves(FastMove *moves) const {
     return static_cast<int>(out - moves);
 }
 
+int FastBoard::generateEvasions(FastMove *moves, const CheckState &cs) const {
+    if (cs.checkers == 0) {
+        return generatePseudoLegalMoves(moves);
+    }
+
+    FastMove *out = moves;
+    const FastColor us = static_cast<FastColor>(sideToMove);
+    const FastColor them = oppositeColor(us);
+    const int kSq = kingSq[us];
+    const Bitboard occ = occupancy();
+
+    // 1. King evasions (captures and retreats, no castling while in check).
+    if (kSq < 64) {
+        Bitboard kingTargets =
+            g_attackTables.king[kSq] & ~byColor[us] & ~byType[King];
+        while (kingTargets != 0) {
+            *out++ = makeFastMove(kSq, popLsb(kingTargets));
+        }
+    }
+
+    // 2. Double check: only king moves can be legal.
+    if ((cs.checkers & (cs.checkers - 1)) != 0 || kSq >= 64) {
+        return static_cast<int>(out - moves);
+    }
+
+    // 3. Single check: non-pinned pieces can capture the checker or interpose
+    // on the ray between king and checker (plus en passant when applicable).
+    const int checkerSq = std::countr_zero(cs.checkers);
+    const Bitboard between = g_attackTables.betweenBB[kSq][checkerSq];
+    const Bitboard targetMask = between | cs.checkers;
+    const Bitboard nonPinned = ~cs.pinned;
+    const Bitboard empty = ~occ;
+
+    // 3a. Pawns.
+    const Bitboard ourPawns = pieces(us, Pawn) & nonPinned;
+    if (ourPawns != 0) {
+        const Bitboard promoRank = us == White ? Rank8 : Rank1;
+        const Bitboard doubleSourceRank = us == White ? Rank2 : Rank7;
+        const int forward = us == White ? -8 : 8;
+
+        // Interpositions (only possible when checker is a non-adjacent slider).
+        if (between != 0) {
+            Bitboard singlePush =
+                (us == White ? (ourPawns >> 8) : (ourPawns << 8)) & between;
+            Bitboard doublePush =
+                (us == White
+                     ? (((ourPawns & doubleSourceRank) >> 8) & empty) >> 8
+                     : (((ourPawns & doubleSourceRank) << 8) & empty) << 8) &
+                between;
+
+            Bitboard promoPushes = singlePush & promoRank;
+            singlePush &= ~promoRank;
+
+            while (singlePush != 0) {
+                const int to = popLsb(singlePush);
+                *out++ = makeFastMove(to - forward, to);
+            }
+            while (doublePush != 0) {
+                const int to = popLsb(doublePush);
+                *out++ = makeFastMove(to - 2 * forward, to);
+            }
+            while (promoPushes != 0) {
+                const int to = popLsb(promoPushes);
+                emitPawnMove(out, to - forward, to, true);
+            }
+        }
+
+        // Captures of the checker itself.
+        Bitboard pawnCapturers =
+            g_attackTables.pawn[them][checkerSq] & ourPawns;
+        const bool isPromoCapture = (cs.checkers & promoRank) != 0;
+        while (pawnCapturers != 0) {
+            const int from = popLsb(pawnCapturers);
+            emitPawnMove(out, from, checkerSq, isPromoCapture);
+        }
+
+        // En passant: legal evasion if the checker is the captured pawn or if
+        // the en passant target square interposes a discovered slider check.
+        if (epSquare >= 0) {
+            const int capSq = epSquare + (us == White ? 8 : -8);
+            if (checkerSq == capSq || (between & squareBB(epSquare)) != 0) {
+                Bitboard epAttackers =
+                    g_attackTables.pawn[them][epSquare] & ourPawns;
+                while (epAttackers != 0) {
+                    const int from = popLsb(epAttackers);
+                    *out++ = makeFastMove(from, epSquare);
+                }
+            }
+        }
+    }
+
+    // 3b. Knights.
+    Bitboard knights = pieces(us, Knight) & nonPinned;
+    while (knights != 0) {
+        const int from = popLsb(knights);
+        Bitboard att = g_attackTables.knight[from] & targetMask;
+        while (att != 0) {
+            *out++ = makeFastMove(from, popLsb(att));
+        }
+    }
+
+    // 3c. Bishops.
+    Bitboard bishops = pieces(us, Bishop) & nonPinned;
+    while (bishops != 0) {
+        const int from = popLsb(bishops);
+        Bitboard att = bishopAttacks(from, occ) & targetMask;
+        while (att != 0) {
+            *out++ = makeFastMove(from, popLsb(att));
+        }
+    }
+
+    // 3d. Rooks.
+    Bitboard rooks = pieces(us, Rook) & nonPinned;
+    while (rooks != 0) {
+        const int from = popLsb(rooks);
+        Bitboard att = rookAttacks(from, occ) & targetMask;
+        while (att != 0) {
+            *out++ = makeFastMove(from, popLsb(att));
+        }
+    }
+
+    // 3e. Queens.
+    Bitboard queens = pieces(us, Queen) & nonPinned;
+    while (queens != 0) {
+        const int from = popLsb(queens);
+        Bitboard att = queenAttacks(from, occ) & targetMask;
+        while (att != 0) {
+            *out++ = makeFastMove(from, popLsb(att));
+        }
+    }
+
+    return static_cast<int>(out - moves);
+}
+
 void FastBoard::makeMoveUnchecked(FastMove move, FastUndo &undo,
                                   bool updatePawnHash) {
     const int from = moveFrom(move);
@@ -1117,7 +1387,6 @@ void FastBoard::makeMoveUnchecked(FastMove move, FastUndo &undo,
     if (epSquare >= 0) {
         hash ^= FastZobrist.enPassantFile[epSquare & 7];
     }
-    hash ^= FastZobrist.castling[castling];
 
     const Bitboard fromBit = squareBB(from);
     const Bitboard toBit = squareBB(to);
@@ -1132,7 +1401,7 @@ void FastBoard::makeMoveUnchecked(FastMove move, FastUndo &undo,
         pawnHash ^= fromKey;
     }
 
-    const bool isEp = pt == Pawn && to == epSquare;
+    const bool isEp = to == epSquare && pt == Pawn;
     const bool isCastle = pt == King && std::abs((to & 7) - (from & 7)) == 2;
     bool hasCapture = false;
 
@@ -1181,12 +1450,20 @@ void FastBoard::makeMoveUnchecked(FastMove move, FastUndo &undo,
     }
 
     FastPiece landPt = pt;
-    if (pt == Pawn && ((to >> 3) == 0 || (to >> 3) == 7)) {
-        const FastPiece promo = movePromo(move);
-        landPt = promo == NoPiece ? Queen : promo;
-        if (isCountedPiece(landPt)) {
-            ++nonPawnCount[us];
+    epSquare = -1;
+    if (pt == Pawn) {
+        if ((to >> 3) == 0 || (to >> 3) == 7) {
+            const FastPiece promo = movePromo(move);
+            landPt = promo == NoPiece ? Queen : promo;
+            if (isCountedPiece(landPt)) {
+                ++nonPawnCount[us];
+            }
+        } else if (std::abs(to - from) == 16) {
+            epSquare = static_cast<int8_t>((from + to) / 2);
+            hash ^= FastZobrist.enPassantFile[epSquare & 7];
         }
+    } else if (pt == King) {
+        kingSq[us] = static_cast<uint8_t>(to);
     }
 
     byColor[us] |= toBit;
@@ -1198,18 +1475,10 @@ void FastBoard::makeMoveUnchecked(FastMove move, FastUndo &undo,
         pawnHash ^= toKey;
     }
 
-    if (pt == King) {
-        kingSq[us] = static_cast<uint8_t>(to);
-    }
-
-    castling &= CastlingMask[from] & CastlingMask[to];
-    hash ^= FastZobrist.castling[castling];
-
-    if (pt == Pawn && std::abs(to - from) == 16) {
-        epSquare = static_cast<int8_t>((from + to) / 2);
-        hash ^= FastZobrist.enPassantFile[epSquare & 7];
-    } else {
-        epSquare = -1;
+    const uint8_t newCastling = castling & CastlingMask[from] & CastlingMask[to];
+    if (newCastling != castling) {
+        hash ^= FastZobrist.castling[castling] ^ FastZobrist.castling[newCastling];
+        castling = newCastling;
     }
 
     halfmoveClock = (pt == Pawn || hasCapture) ? 0 : (halfmoveClock + 1);
@@ -1296,10 +1565,7 @@ void FastBoard::unmakeMove(FastMove move, const FastUndo &undo) {
     nonPawnCount = undo.previousNonPawnCount;
 }
 
-bool FastBoard::makeNullMove(FastNullUndo &undo) {
-    if (isInCheck(static_cast<FastColor>(sideToMove))) {
-        return false;
-    }
+void FastBoard::makeNullMoveUnchecked(FastNullUndo &undo) {
     undo.previousEpSquare = epSquare;
     undo.previousHash = hash;
     if (epSquare >= 0) {
@@ -1308,6 +1574,13 @@ bool FastBoard::makeNullMove(FastNullUndo &undo) {
     }
     sideToMove = oppositeColor(static_cast<FastColor>(sideToMove));
     hash ^= FastZobrist.sideToMove;
+}
+
+bool FastBoard::makeNullMove(FastNullUndo &undo) {
+    if (isInCheck(static_cast<FastColor>(sideToMove))) {
+        return false;
+    }
+    makeNullMoveUnchecked(undo);
     return true;
 }
 
@@ -1320,7 +1593,8 @@ void FastBoard::unmakeNullMove(const FastNullUndo &undo) {
 bool FastBoard::hasAnyLegalMove() const {
     const CheckState cs = computeCheckState();
     FastMove moves[256];
-    const int count = generatePseudoLegalMoves(moves);
+    const int count = cs.checkers != 0 ? generateEvasions(moves, cs)
+                                       : generatePseudoLegalMoves(moves);
     for (int i = 0; i < count; ++i) {
         if (isLegalMove(moves[i], cs)) {
             return true;
@@ -1344,8 +1618,8 @@ int seeValueFast(const FastBoard &pos, FastMove move) {
 
     const int victimValue =
         victimByte != 0
-            ? pieceTypeValue(pieceByteType(victimByte))
-            : (enPassant ? pieceTypeValue(Pawn) : 0);
+            ? seePieceValue(pieceByteType(victimByte))
+            : (enPassant ? seePieceValue(Pawn) : 0);
 
     FastPiece landingPt = moverPt;
     if (const FastPiece promo = movePromo(move); promo != NoPiece) {
@@ -1365,17 +1639,21 @@ int seeValueFast(const FastBoard &pos, FastMove move) {
 
     // Kings are excluded from SEE exchanges to match Rules-based SEE semantics.
     Bitboard attackers =
-        ((g_attackTables.pawn[Black][to] & pos.pieces(White, Pawn)) |
-         (g_attackTables.pawn[White][to] & pos.pieces(Black, Pawn)) |
-         (g_attackTables.knight[to] & pos.byType[Knight]) |
-         (bishopAttacks(to, occ) & diagSliders) |
-         (rookAttacks(to, occ) & orthoSliders)) &
-        occ;
+        (g_attackTables.pawn[Black][to] & pos.pieces(White, Pawn)) |
+        (g_attackTables.pawn[White][to] & pos.pieces(Black, Pawn)) |
+        (g_attackTables.knight[to] & pos.byType[Knight]);
+    if ((g_attackTables.pseudoBishop[to] & diagSliders & occ) != 0) {
+        attackers |= bishopAttacks(to, occ) & diagSliders;
+    }
+    if ((g_attackTables.pseudoRook[to] & orthoSliders & occ) != 0) {
+        attackers |= rookAttacks(to, occ) & orthoSliders;
+    }
+    attackers &= occ;
 
     constexpr int MaxSeePlies = 32;
     int gain[MaxSeePlies + 1] = {};
     gain[0] = victimValue;
-    int onSquareValue = pieceTypeValue(landingPt);
+    int onSquareValue = seePieceValue(landingPt);
     int depth = 0;
     FastColor side = oppositeColor(us);
 
@@ -1387,27 +1665,32 @@ int seeValueFast(const FastBoard &pos, FastMove move) {
 
         FastPiece attPt = NoPiece;
         Bitboard subset = 0;
-        for (const FastPiece pt : {Pawn, Knight, Bishop, Rook, Queen}) {
-            subset = sideAttackers & pos.byType[pt];
-            if (subset != 0) {
-                attPt = pt;
-                break;
-            }
-        }
-        if (attPt == NoPiece) {
+        if ((subset = sideAttackers & pos.byType[Pawn]) != 0) {
+            attPt = Pawn;
+        } else if ((subset = sideAttackers & pos.byType[Knight]) != 0) {
+            attPt = Knight;
+        } else if ((subset = sideAttackers & pos.byType[Bishop]) != 0) {
+            attPt = Bishop;
+        } else if ((subset = sideAttackers & pos.byType[Rook]) != 0) {
+            attPt = Rook;
+        } else if ((subset = sideAttackers & pos.byType[Queen]) != 0) {
+            attPt = Queen;
+        } else {
             break;
         }
 
         ++depth;
         gain[depth] = onSquareValue - gain[depth - 1];
-        onSquareValue = pieceTypeValue(attPt);
+        onSquareValue = seePieceValue(attPt);
 
         const int attSq = std::countr_zero(subset);
         occ ^= squareBB(attSq);
-        if (attPt == Pawn || attPt == Bishop || attPt == Queen) {
+        if ((attPt == Pawn || attPt == Bishop || attPt == Queen) &&
+            (g_attackTables.pseudoBishop[to] & diagSliders & occ) != 0) {
             attackers |= bishopAttacks(to, occ) & diagSliders;
         }
-        if (attPt == Rook || attPt == Queen) {
+        if ((attPt == Rook || attPt == Queen) &&
+            (g_attackTables.pseudoRook[to] & orthoSliders & occ) != 0) {
             attackers |= rookAttacks(to, occ) & orthoSliders;
         }
         attackers &= occ;
@@ -1419,6 +1702,127 @@ int seeValueFast(const FastBoard &pos, FastMove move) {
         --depth;
     }
     return gain[0];
+}
+
+bool seeGe(const FastBoard &pos, FastMove move, int threshold) {
+    const int from = moveFrom(move);
+    const int to = moveTo(move);
+    const uint8_t moverByte = pos.board[from];
+    if (moverByte == 0) {
+        return 0 >= threshold;
+    }
+    const FastPiece moverPt = pieceByteType(moverByte);
+    const FastColor us = pieceByteColor(moverByte);
+    const uint8_t victimByte = pos.board[to];
+    const bool enPassant = victimByte == 0 && moverPt == Pawn &&
+                           (from & 7) != (to & 7);
+
+    const int victimValue =
+        victimByte != 0
+            ? seePieceValue(pieceByteType(victimByte))
+            : (enPassant ? seePieceValue(Pawn) : 0);
+
+    FastPiece landingPt = moverPt;
+    int promoGain = 0;
+    if (const FastPiece promo = movePromo(move); promo != NoPiece) {
+        landingPt = promo;
+        promoGain = seePieceValue(promo) - seePieceValue(Pawn);
+    } else if (moverPt == Pawn && ((to >> 3) == 0 || (to >> 3) == 7)) {
+        landingPt = Queen;
+        promoGain = seePieceValue(Queen) - seePieceValue(Pawn);
+    }
+
+    int swap = victimValue + promoGain - threshold;
+    if (swap < 0) {
+        return false;
+    }
+    swap = seePieceValue(landingPt) - swap - 1;
+    if (swap < 0) {
+        return true;
+    }
+
+    Bitboard occ = (pos.occupancy() ^ squareBB(from)) & ~squareBB(to);
+    if (enPassant) {
+        const int capSq = to + (us == White ? 8 : -8);
+        occ &= ~squareBB(capSq);
+    }
+
+    const Bitboard diagSliders = pos.byType[Bishop] | pos.byType[Queen];
+    const Bitboard orthoSliders = pos.byType[Rook] | pos.byType[Queen];
+
+    Bitboard attackers =
+        (g_attackTables.pawn[Black][to] & pos.pieces(White, Pawn)) |
+        (g_attackTables.pawn[White][to] & pos.pieces(Black, Pawn)) |
+        (g_attackTables.knight[to] & pos.byType[Knight]) |
+        (g_attackTables.king[to] & pos.byType[King]);
+    if ((g_attackTables.pseudoBishop[to] & diagSliders & occ) != 0) {
+        attackers |= bishopAttacks(to, occ) & diagSliders;
+    }
+    if ((g_attackTables.pseudoRook[to] & orthoSliders & occ) != 0) {
+        attackers |= rookAttacks(to, occ) & orthoSliders;
+    }
+
+    int res = 1;
+    FastColor stm = oppositeColor(us);
+
+    while (true) {
+        attackers &= occ;
+        const Bitboard stmAttackers = attackers & pos.byColor[stm];
+        if (stmAttackers == 0) {
+            break;
+        }
+
+        res ^= 1;
+
+        Bitboard subset = 0;
+        FastPiece attPt = NoPiece;
+        if ((subset = stmAttackers & pos.byType[Pawn]) != 0) {
+            attPt = Pawn;
+        } else if ((subset = stmAttackers & pos.byType[Knight]) != 0) {
+            attPt = Knight;
+        } else if ((subset = stmAttackers & pos.byType[Bishop]) != 0) {
+            attPt = Bishop;
+        } else if ((subset = stmAttackers & pos.byType[Rook]) != 0) {
+            attPt = Rook;
+        } else if ((subset = stmAttackers & pos.byType[Queen]) != 0) {
+            attPt = Queen;
+        } else {
+            // Only King can recapture: legal iff opponent has no attackers
+            // remaining after vacating the king's square.
+            const int kingAttSq = std::countr_zero(stmAttackers);
+            occ ^= squareBB(kingAttSq);
+            if ((g_attackTables.pseudoBishop[to] & diagSliders & occ) != 0) {
+                attackers |= bishopAttacks(to, occ) & diagSliders;
+            }
+            if ((g_attackTables.pseudoRook[to] & orthoSliders & occ) != 0) {
+                attackers |= rookAttacks(to, occ) & orthoSliders;
+            }
+            attackers &= occ;
+            if ((attackers & pos.byColor[oppositeColor(stm)]) != 0) {
+                res ^= 1;
+            }
+            break;
+        }
+
+        swap = seePieceValue(attPt) - swap - 1;
+        if (swap < 0) {
+            break;
+        }
+
+        const int attSq = std::countr_zero(subset);
+        occ ^= squareBB(attSq);
+        if ((attPt == Pawn || attPt == Bishop || attPt == Queen) &&
+            (g_attackTables.pseudoBishop[to] & diagSliders & occ) != 0) {
+            attackers |= bishopAttacks(to, occ) & diagSliders;
+        }
+        if ((attPt == Rook || attPt == Queen) &&
+            (g_attackTables.pseudoRook[to] & orthoSliders & occ) != 0) {
+            attackers |= rookAttacks(to, occ) & orthoSliders;
+        }
+        stm = oppositeColor(stm);
+    }
+
+    return res != 0;
 }
 
 } // namespace HeuristicSearch

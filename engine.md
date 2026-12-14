@@ -62,28 +62,31 @@ Pour chaque lot :
 
 *Objectif : réduire l'empreinte cache L1D et le coût CPU par nœud.*
 
-- [ ] **Unifier les buffers de `MovePicker` (6 Ko → 2 Ko par pli)** (`heuristicsearch.cpp`) :
-  - *Actuel* : `good_[256]`, `quiets_[256]`, `bad_[256]` = ~6 Ko sur la pile par pli (~180 Ko à 30 plis, dépasse L1D).
-  - *Cible* : un seul tableau `ScoredMove moves_[MaxMoves]` partagé, partitionné en place (bonnes tactiques en tête, mauvaises tactiques en fin ou segment dédié, calmes générés après les tactiques).
-- [ ] **Remplacer le tri par sélection $O(N^2)$ intégral des coups calmes** (`heuristicsearch.cpp`, `MovePicker::next`) :
-  - Utiliser un *partial insertion sort* au-dessus d'un seuil d'historique (les coups à score très négatif n'ont pas besoin d'être triés finement).
-  - Éviter le double décodage `isTacticalMove()` + `computeCaptureGain()` dans `generateTacticals()`.
-- [ ] **Ajouter un générateur dédié aux évasions d'échec `FastBoard::generateEvasions()`** (`fastboard.cpp`, `heuristicsearch.cpp`) :
-  - *Actuel* : en échec (y compris double échec), `MovePicker` génère tous les coups pseudo-légaux de toutes les pièces puis filtre via `isLegalMove()`.
-  - *Cible* : en double échec, ne générer que les coups du roi ; en échec simple, ne générer que les coups du roi et les captures/interpositions sur `betweenBB[kSq][checkerSq] | cs.checkers` (+ prise en passant si le pion donnant échec est capturable e.p.).
-- [ ] **Optimiser `FastBoard::computeCheckState()`** (`fastboard.cpp`, `heuristicsearch.cpp`) :
-  - Précalculer `pseudoBishopAttacks[64]` et `pseudoRookAttacks[64]` (`occ = 0`, 1 Ko au total) dans `AttackTables` au lieu d'appeler `bishopAttacks(kSq, 0)` / `rookAttacks(kSq, 0)` via les tables magic.
-  - Éviter le double appel à `computeCheckState()` dans `repetitionHash()` lorsqu'un `epSquare` est présent (passer `cs` ou ne vérifier la légalité e.p. que si nécessaire).
-  - Différer `computeCheckState()` du nœud fils après les coupures immédiates (répétition / TT) lorsque c'est rentable, ou séparer le calcul léger de `checkers` de celui de `pinned`.
-- [ ] **Implémenter `seeGe(pos, move, threshold)` avec constantes `constexpr`** (`fastboard.cpp`, `heuristicsearch.cpp`) :
-  - Remplacer les appels à `HeuristicEval::pieceValue()` dans `seeValueFast()` par une table `constexpr` interne (sans appel inter-TU et indépendant des réglages classiques quand NNUE est actif).
-  - Ajouter `seeGe()` avec sortie anticipée (*early-exit*) pour `MovePicker`, SEE pruning et `quiescence` (garder `seeValueFast()` pour l'API/les tests existants).
-- [ ] **Envisager le support optionnel BMI2 `PEXT`** (`fastboard.h` / `fastboard.cpp`) :
-  - Dispatch runtime ou option CMake pour `_pext_u64` sur CPU x86-64 à `PEXT` rapide (Intel Haswell+, AMD Zen 3+ ; exclure Zen 1/2).
+- [x] **Unifier les buffers de `MovePicker` (9 Ko → 2 Ko par pli)** (`heuristicsearch.cpp`) :
+  - `ScoredMove` compacté à 8 octets (`static_assert(sizeof(ScoredMove) == 8)`) avec `gain` (12 bits) et flags (`FlagTactical`, `FlagLosing`, `FlagNeedsSee`) dans `uint16_t meta` ; un seul tableau `ScoredMove moves_[MaxMoves]` (2 KiB) partagé en place (bonnes tactiques puis calmes en tête `[0..end_)`, mauvaises tactiques empilées par le haut `[badBegin_..MaxMoves)`).
+  - Lecture paresseuse des killers/counterMove (ignorée en quiescence `tacticalOnly_`), filtrage delta-pruning `minGain` avant `isLegalMove`/`seeGe` en quiescence, et SEE paresseux en `StageGoodTacticals`.
+- [x] **Remplacer le tri par sélection $O(N^2)$ intégral des coups calmes** (`heuristicsearch.cpp`, `MovePicker::next`) :
+  - `partialInsertionSort()` avec seuil `-3500 * max(1, depth)` sur les coups calmes (puis parcours linéaire en `StageQuiets`) et pointeurs `mainHistory`/`contHist` hissés hors de la boucle de génération.
+  - Suppression du double décodage `isTacticalMove()` + `computeCaptureGain()` dans `generateTacticals()` et `tryEmitTtMove()`.
+- [x] **Ajouter un générateur dédié aux évasions d'échec `FastBoard::generateEvasions()`** (`fastboard.cpp`, `heuristicsearch.cpp`) :
+  - En double échec : coups du roi seuls (sans roque) ; en échec simple : coups du roi + pièces non clouées ciblant `betweenBB[kSq][checkerSq] | cs.checkers` + prise en passant (capture du pion donnant échec ou interposition sur échec découvert).
+  - Intégré dans `MovePicker` (`StageEvasionTt` → `StageGenEvasions` → `StageEvasions`, sans re-vérifier `isLegalMove` pour les évasions non-roi/non-e.p.), `FastBoard::hasAnyLegalMove()` et la racine (`HeuristicEval::search` / `scoreRootMoves`).
+- [x] **Optimiser `FastBoard::computeCheckState()`** (`fastboard.cpp`, `heuristicsearch.cpp`) :
+  - Tables `pseudoBishop[64]` et `pseudoRook[64]` (1 Ko total) dans `AttackTables`, utilisées dans `computeCheckState()`, `computeCheckers()`, `computePinned()`, `isSquareAttackedOcc()`, `isPseudoLegalMove()`, `givesCheck()` (qui évite aussi les lookups inutiles sur coups non alignés) et `seeValueFast()`/`seeGe()`.
+  - `repetitionHash()` inliné sur le chemin rapide (`epSquare < 0`) et `isEnPassantLegal()` autonome sans appel à `computeCheckState()` ; `isPathDraw()` court-circuité pour `halfmoveClock < 4` et boucle à `curIdx - 4`.
+  - Séparation `computeCheckers()` / `computePinned()` avec calcul différé de `pinned` dans `MovePicker` (sauté sur toutes les coupures TT/RFP/Razoring/NMP/stand-pat/double échec et sur ~75 % des coups TT non alignés avec le roi) ; `makeNullMoveUnchecked()` en NMP + propagation de `checkers = 0`.
+- [x] **Implémenter `seeGe(pos, move, threshold)` avec constantes `constexpr`** (`fastboard.h`, `fastboard.cpp`, `heuristicsearch.cpp`) :
+  - Table interne `constexpr SeePieceValues` (`{0, 100, 320, 330, 500, 900, 20000}`) dans `fastboard.h` (suppression de la dépendance `heuristiceval.h` dans `fastboard.cpp`).
+  - `seeGe(pos, move, threshold)` avec *early-exit*, prise en compte exacte des promotions et des recaptures par le roi (utilisé par `MovePicker`, SEE pruning à `depth <= 3` et `quiescence`), tout en conservant `seeValueFast()` pour l'API/les tests existants.
+- [x] **Support optionnel BMI2 `PEXT`** (`CMakeLists.txt`, `fastboard.h`, `fastboard.cpp`) :
+  - Option CMake `CHESSGUI_USE_PEXT` (`OFF` par défaut pour les binaires portables et AMD Zen 1/2), propageant `-mbmi2` / `CHESSGUI_USE_PEXT=1` en `PUBLIC` sur `chesscore` pour `_pext_u64` inline dans `bishopAttacks()`/`rookAttacks()`.
+  - Sonde runtime `hasFastBmi2Pext()` via CPUID (vrai sur Intel BMI2 Haswell+ et AMD famille ≥ `0x19` Zen 3+, faux sur AMD Zen 1/2 famille `0x17`).
 
-**Critères d'acceptation** :
-- Gain NPS mesuré sur `bench` (attendu : +15 % à +30 %).
-- Exactitude stricte des coups générés vérifiée par tests perft / `RulesTest` / `HeuristicEvalTest`.
+**Résultats mesurés (Classical Release + LTO, AMD Ryzen 5 3600 Zen 2 — `CHESSGUI_USE_PEXT=OFF`, vs Lot 1)** :
+- `depth 8, 1T` : **729 796 nœuds** (-11,4 %) · **582,3 ms** vs 758,2 ms (**-23,2 % temps**) · **1,253 Mnps** vs 1,086 Mnps (**+15,4 % NPS**, médiane 1,259 Mnps) · sig `792025797e7eb8ef` (identique sur `chessgui-uci bench 8`).
+- `depth 10, 1T` : **2 331 567 nœuds** (-17,7 %) · **1 847,9 ms** vs 2 638,0 ms (**-30,0 % temps**) · **1,262 Mnps** vs 1,074 Mnps (**+17,5 % NPS**, médiane **1,254 Mnps**, +19,5 %) · sig `7736455b9ebc68b9`.
+- `depth 10, 4T` : **5 714 776 nœuds** · **1 184,7 ms** vs 1 490,6 ms (**-20,5 % temps**) · **4,824 Mnps** vs 4,231 Mnps (**+14,0 % NPS**, médiane **5,018 Mnps**, +15,3 %).
+- Validation complète : **27/27 CTest** (dont `HeuristicEvalTest` 90/90 avec perft évasions, split checkState, `seeGe` roi/promotions, détection BMI2) + build `CHESSGUI_USE_PEXT=ON` compilé et validé sur `HeuristicEvalTest`.
 
 ---
 
@@ -199,7 +202,7 @@ Pour chaque lot :
 | --- | --- | --- | --- |
 | Lot 0 — Bench & Métrologie | Fait | Baseline : 823 361 nœuds @ d8 1T (~1,08 Mnps, sig `5d6a853a2b9cfae7`) ; 2 832 525 @ d10 1T (~1,05 Mnps) ; 4,22 Mnps @ d10 4T | `tools/benchpositions.h`, `tools/evalprobe.cpp`, `tools/chessgui_uci.cpp` |
 | Lot 1 — Quick Wins Mémoire & TT | Fait | d10 1T : +2,2 % NPS (1,075 Mnps) ; d10 4T : -7,6 % temps (4,35 Mnps) ; fuite `retired_` éliminée ; 0 copie NNUE sur null-move | `heuristicsearch.cpp`, `tests/nnue_test.cpp` |
-| Lot 2 — FastBoard, MovePicker & SEE | À faire | — | — |
+| Lot 2 — FastBoard, MovePicker & SEE | Fait | d10 1T : **+17,5 % NPS** (1,262 Mnps, -30,0 % temps, -17,7 % nœuds) ; d10 4T : **+14,0 % NPS** (4,824 Mnps, médiane 5,018 Mnps, -20,5 % temps) | `fastboard.h/.cpp`, `heuristicsearch.cpp`, `CMakeLists.txt`, `tests/heuristiceval_test.cpp` |
 | Lot 3 — NNUE, Finales & SIMD | À faire | — | — |
 | Lot 4 — Recherche Palier Elo 1 | À faire | — | — |
 | Lot 5 — Recherche Palier Elo 2 | À faire | — | — |

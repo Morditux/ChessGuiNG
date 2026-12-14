@@ -191,6 +191,11 @@ set_source_files_properties("${opening_book}" PROPERTIES
 # (opening book, pieces) are always linked, because all objects are included.
 # ---------------------------------------------------------------------------
 
+# Optional BMI2 PEXT sliding-piece attack lookups (fast on Intel Haswell+ and
+# AMD Zen 3+; leave OFF for portable releases and AMD Zen 1/2).
+option(CHESSGUI_USE_PEXT
+        "Use BMI2 PEXT instructions for sliding attack lookups" OFF)
+
 # chesscore: UI-independent game logic, Qt Core and Network.
 add_library(chesscore OBJECT
         appconfig.cpp
@@ -245,6 +250,14 @@ target_compile_definitions(chesscore PUBLIC
         CHESSGUI_NNUE_FILENAME="${CHESSGUI_NNUE_FILENAME}"
         CHESSGUI_BUILD_NNUE_PATH="${CHESSGUI_BUILD_NNUE}"
 )
+if (CHESSGUI_USE_PEXT)
+    target_compile_definitions(chesscore PUBLIC CHESSGUI_USE_PEXT=1)
+    if (MSVC)
+        target_compile_options(chesscore PUBLIC /arch:AVX2)
+    else()
+        target_compile_options(chesscore PUBLIC -mbmi2)
+    endif()
+endif()
 
 # The opening book resource is embedded once here and is available to every
 # target linking chesscore.

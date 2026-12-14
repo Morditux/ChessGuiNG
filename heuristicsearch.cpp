@@ -708,6 +708,9 @@ bool isPathDraw(const FastBoard &pos, SearchState &state, int ply, bool inCheck)
     const quint64 repKey = pos.repetitionHash();
     state.repKeys[curIdx] = repKey;
 
+    if (pos.halfmoveClock < 4) {
+        return false;
+    }
     if (pos.halfmoveClock >= 100 && (!inCheck || pos.hasAnyLegalMove())) {
         return true;
     }
@@ -715,7 +718,7 @@ bool isPathDraw(const FastBoard &pos, SearchState &state, int ply, bool inCheck)
     const int minIdx = std::max(state.lastNullKeyIndex + 1,
                                 curIdx - pos.halfmoveClock);
     int preRootHits = 0;
-    for (int idx = curIdx - 2; idx >= minIdx; idx -= 2) {
+    for (int idx = curIdx - 4; idx >= minIdx; idx -= 2) {
         if (state.repKeys[idx] == repKey) {
             if (idx >= state.rootKeyIndex) {
                 return true;
@@ -777,37 +780,65 @@ inline int readContinuationHistory(const SearchState &state, int ply,
     return sum;
 }
 
+constexpr uint16_t FlagTactical = 1u << 12;
+constexpr uint16_t FlagLosing   = 1u << 13;
+constexpr uint16_t FlagNeedsSee = 1u << 14;
+constexpr uint16_t GainMask     = 0x0FFFu;
+
 struct ScoredMove {
     FastMove move = NoFastMove;
-    int16_t seeOrGain = 0;
-    uint8_t flags = 0; // bit 0 = tactical, bit 1 = losingCapture
+    uint16_t meta = 0; // bits 0..11 = capture/promo gain, bits 12..14 = flags
     int32_t score = 0;
+
+    [[nodiscard]] constexpr int gain() const {
+        return static_cast<int>(meta & GainMask);
+    }
+    [[nodiscard]] constexpr bool isTactical() const {
+        return (meta & FlagTactical) != 0;
+    }
+    [[nodiscard]] constexpr bool isLosing() const {
+        return (meta & FlagLosing) != 0;
+    }
+    [[nodiscard]] constexpr bool needsSee() const {
+        return (meta & FlagNeedsSee) != 0;
+    }
 };
 
-constexpr uint8_t FlagTactical = 1;
-constexpr uint8_t FlagLosing = 2;
+static_assert(sizeof(ScoredMove) == 8,
+              "ScoredMove must be 8 bytes so MovePicker fits in 2 KiB");
+
+inline void partialInsertionSort(ScoredMove *begin, ScoredMove *end, int limit) {
+    for (ScoredMove *sortedEnd = begin, *p = begin + 1; p < end; ++p) {
+        if (p->score >= limit) {
+            const ScoredMove tmp = *p;
+            *p = *++sortedEnd;
+            ScoredMove *q = sortedEnd;
+            while (q != begin && (q - 1)->score < tmp.score) {
+                *q = *(q - 1);
+                --q;
+            }
+            *q = tmp;
+        }
+    }
+}
+
+inline void insertionSortAll(ScoredMove *begin, ScoredMove *end) {
+    for (ScoredMove *p = begin + 1; p < end; ++p) {
+        const ScoredMove tmp = *p;
+        ScoredMove *q = p;
+        while (q != begin && (q - 1)->score < tmp.score) {
+            *q = *(q - 1);
+            --q;
+        }
+        *q = tmp;
+    }
+}
 
 inline bool isTacticalMove(const FastBoard &pos, FastMove move) {
     const int from = moveFrom(move);
     const int to = moveTo(move);
     return pos.board[to] != 0 || movePromo(move) != NoPiece ||
            (pieceByteType(pos.board[from]) == Pawn && to == pos.epSquare);
-}
-
-inline int computeCaptureGain(const FastBoard &pos, FastMove move) {
-    const int from = moveFrom(move);
-    const int to = moveTo(move);
-    const uint8_t toByte = pos.board[to];
-    int gain = 0;
-    if (toByte != 0) {
-        gain += orderingPieceValue(pieceByteType(toByte));
-    } else if (pieceByteType(pos.board[from]) == Pawn && to == pos.epSquare) {
-        gain += orderingPieceValue(Pawn);
-    }
-    if (const FastPiece promo = movePromo(move); promo != NoPiece) {
-        gain += orderingPieceValue(promo);
-    }
-    return gain;
 }
 
 class MovePicker {
@@ -822,45 +853,47 @@ public:
         StageGenQuiets,
         StageQuiets,
         StageBadTacticals,
+        StageEvasionTt,
+        StageGenEvasions,
+        StageEvasions,
         StageDone
     };
 
-    MovePicker(const FastBoard &pos, const CheckState &cs,
-               const SearchState &state, int ply, FastMove ttMove,
+    MovePicker(const FastBoard &pos, Bitboard checkers,
+               const SearchState &state, int ply, int depth, FastMove ttMove,
                bool tacticalOnly)
         : pos_(pos),
-          cs_(cs),
+          cs_{checkers, 0},
           state_(state),
           ply_(ply),
+          depth_(depth),
           ttMove_(ttMove),
           tacticalOnly_(tacticalOnly) {
-        if (ply < MaxSearchPly) {
-            killer0_ = state.killers[ply][0];
-            killer1_ = state.killers[ply][1];
+        if (!tacticalOnly_) {
+            if (ply < MaxSearchPly) {
+                killer0_ = state.killers[ply][0];
+                killer1_ = state.killers[ply][1];
+            }
+            if (state.mem != nullptr && ply > 0 && state.prevToSq[ply - 1] >= 0) {
+                counterMove_ =
+                    state.mem->counterMoves[state.prevMovedByte[ply - 1] & 15]
+                                           [state.prevToSq[ply - 1]];
+            }
         }
-        if (state.mem != nullptr && ply > 0 && state.prevToSq[ply - 1] >= 0) {
-            counterMove_ = state.mem->counterMoves[state.prevMovedByte[ply - 1] & 15]
-                                                  [state.prevToSq[ply - 1]];
-        }
-        if (ttMove_ == NoFastMove) {
+        if (cs_.checkers != 0) {
+            stage_ = (ttMove_ != NoFastMove) ? StageEvasionTt : StageGenEvasions;
+        } else if (ttMove_ == NoFastMove) {
             stage_ = StageGenTacticals;
         }
     }
 
-    bool next(ScoredMove &out) {
+    bool next(ScoredMove &out, int minGain = -1) {
         while (stage_ != StageDone) {
             switch (stage_) {
             case StageTtMove:
                 stage_ = StageGenTacticals;
-                if (ttMove_ != NoFastMove &&
-                    (!tacticalOnly_ || isTacticalMove(pos_, ttMove_)) &&
-                    pos_.isPseudoLegalMove(ttMove_) &&
-                    pos_.isLegalMove(ttMove_, cs_)) {
-                    out.move = ttMove_;
-                    out.flags = isTacticalMove(pos_, ttMove_) ? FlagTactical : 0;
-                    out.seeOrGain = static_cast<int16_t>(
-                        (out.flags & FlagTactical) ? computeCaptureGain(pos_, ttMove_) : 0);
-                    out.score = 2'000'000;
+                if (tryEmitTtMove(out, /*enforceTacticalOnly=*/tacticalOnly_,
+                                  minGain)) {
                     return true;
                 }
                 break;
@@ -871,19 +904,35 @@ public:
                 break;
 
             case StageGoodTacticals:
-                if (goodIdx_ < goodCount_) {
-                    int best = goodIdx_;
-                    for (int j = goodIdx_ + 1; j < goodCount_; ++j) {
-                        if (good_[j].score > good_[best].score) {
+                while (cur_ < end_) {
+                    int best = cur_;
+                    for (int j = cur_ + 1; j < end_; ++j) {
+                        if (moves_[j].score > moves_[best].score) {
                             best = j;
                         }
                     }
-                    std::swap(good_[goodIdx_], good_[best]);
-                    out = good_[goodIdx_++];
-                    if (pos_.isLegalMove(out.move, cs_)) {
-                        return true;
+                    std::swap(moves_[cur_], moves_[best]);
+                    ScoredMove sm = moves_[cur_++];
+                    if (tacticalOnly_ && sm.gain() <= minGain) {
+                        continue;
                     }
-                    break;
+                    ensurePinned();
+                    if (!isLegalNonCheckWithPinned(sm.move)) {
+                        continue;
+                    }
+                    if (sm.needsSee()) {
+                        if (!seeGe(pos_, sm.move, 0)) {
+                            if (!tacticalOnly_) {
+                                sm.meta = static_cast<uint16_t>(
+                                    (sm.meta & ~FlagNeedsSee) | FlagLosing);
+                                moves_[--badBegin_] = sm;
+                            }
+                            continue;
+                        }
+                        sm.meta = static_cast<uint16_t>(sm.meta & ~FlagNeedsSee);
+                    }
+                    out = sm;
+                    return true;
                 }
                 stage_ = tacticalOnly_ ? StageDone : StageKiller0;
                 break;
@@ -893,8 +942,8 @@ public:
                 if (killer0_ != NoFastMove && killer0_ != ttMove_ &&
                     !isTacticalMove(pos_, killer0_) &&
                     pos_.isPseudoLegalMove(killer0_) &&
-                    pos_.isLegalMove(killer0_, cs_)) {
-                    out = {killer0_, 0, 0, 800'000};
+                    isLegalNonCheckLazy(killer0_)) {
+                    out = {killer0_, 0, 800'000};
                     return true;
                 }
                 break;
@@ -905,8 +954,8 @@ public:
                     killer1_ != killer0_ &&
                     !isTacticalMove(pos_, killer1_) &&
                     pos_.isPseudoLegalMove(killer1_) &&
-                    pos_.isLegalMove(killer1_, cs_)) {
-                    out = {killer1_, 0, 0, 799'000};
+                    isLegalNonCheckLazy(killer1_)) {
+                    out = {killer1_, 0, 799'000};
                     return true;
                 }
                 break;
@@ -917,49 +966,77 @@ public:
                     counterMove_ != killer0_ && counterMove_ != killer1_ &&
                     !isTacticalMove(pos_, counterMove_) &&
                     pos_.isPseudoLegalMove(counterMove_) &&
-                    pos_.isLegalMove(counterMove_, cs_)) {
-                    out = {counterMove_, 0, 0, 798'000};
+                    isLegalNonCheckLazy(counterMove_)) {
+                    out = {counterMove_, 0, 798'000};
                     return true;
                 }
                 break;
 
             case StageGenQuiets:
                 generateQuiets();
+                if (end_ > 0) {
+                    ensurePinned();
+                }
                 stage_ = StageQuiets;
                 break;
 
             case StageQuiets:
-                if (quietIdx_ < quietCount_) {
-                    int best = quietIdx_;
-                    for (int j = quietIdx_ + 1; j < quietCount_; ++j) {
-                        if (quiets_[j].score > quiets_[best].score) {
-                            best = j;
-                        }
-                    }
-                    std::swap(quiets_[quietIdx_], quiets_[best]);
-                    out = quiets_[quietIdx_++];
-                    if (pos_.isLegalMove(out.move, cs_)) {
+                while (cur_ < end_) {
+                    out = moves_[cur_++];
+                    if (isLegalQuietWithPinned(out.move)) {
                         return true;
                     }
-                    break;
                 }
+                cur_ = badBegin_;
                 stage_ = StageBadTacticals;
                 break;
 
             case StageBadTacticals:
-                if (badIdx_ < badCount_) {
-                    int best = badIdx_;
-                    for (int j = badIdx_ + 1; j < badCount_; ++j) {
-                        if (bad_[j].score > bad_[best].score) {
+                while (cur_ < MaxMoves) {
+                    int best = cur_;
+                    for (int j = cur_ + 1; j < MaxMoves; ++j) {
+                        if (moves_[j].score > moves_[best].score) {
                             best = j;
                         }
                     }
-                    std::swap(bad_[badIdx_], bad_[best]);
-                    out = bad_[badIdx_++];
+                    std::swap(moves_[cur_], moves_[best]);
+                    out = moves_[cur_++];
+                    if (out.isLosing()) {
+                        return true;
+                    }
+                    ensurePinned();
+                    if (isLegalNonCheckWithPinned(out.move)) {
+                        return true;
+                    }
+                }
+                stage_ = StageDone;
+                break;
+
+            case StageEvasionTt:
+                stage_ = StageGenEvasions;
+                if (tryEmitTtMove(out, /*enforceTacticalOnly=*/false, -1)) {
+                    return true;
+                }
+                break;
+
+            case StageGenEvasions:
+                ensurePinned();
+                generateEvasions();
+                stage_ = StageEvasions;
+                break;
+
+            case StageEvasions:
+                while (cur_ < end_) {
+                    out = moves_[cur_++];
+                    const int from = moveFrom(out.move);
+                    if (from != pos_.kingSq[pos_.sideToMove] &&
+                        !(moveTo(out.move) == pos_.epSquare &&
+                          pieceByteType(pos_.board[from]) == Pawn)) {
+                        return true;
+                    }
                     if (pos_.isLegalMove(out.move, cs_)) {
                         return true;
                     }
-                    break;
                 }
                 stage_ = StageDone;
                 break;
@@ -972,9 +1049,119 @@ public:
     }
 
 private:
+    inline void ensurePinned() {
+        if (!pinnedReady_) {
+            cs_.pinned = (cs_.checkers & (cs_.checkers - 1)) != 0
+                             ? Bitboard{0}
+                             : pos_.computePinned(cs_.checkers);
+            pinnedReady_ = true;
+        }
+    }
+
+    // Lazy legality check for single-move stages (TT / killers / countermove)
+    // when cs_.checkers == 0: uses the 1 KiB pseudo-attack tables to avoid
+    // computing cs_.pinned or touching the 32 KiB lineBB table unless `from`
+    // actually lies on a ray with our king.
+    inline bool isLegalNonCheckLazy(FastMove m) {
+        const int from = moveFrom(m);
+        const int to = moveTo(m);
+        const int kSq = pos_.kingSq[pos_.sideToMove];
+        if (from == kSq ||
+            (to == pos_.epSquare && pieceByteType(pos_.board[from]) == Pawn)) {
+            return pos_.isLegalMove(m, cs_);
+        }
+        const Bitboard fromBit = squareBB(from);
+        if (!pinnedReady_) {
+            if (((g_attackTables.pseudoBishop[kSq] |
+                  g_attackTables.pseudoRook[kSq]) &
+                 fromBit) == 0) {
+                return true;
+            }
+            ensurePinned();
+        }
+        return (cs_.pinned & fromBit) == 0 ||
+               (g_attackTables.lineBB[kSq][from] & squareBB(to)) != 0;
+    }
+
+    // Zero-memory-read fast path once cs_.pinned is known (cs_.checkers == 0).
+    inline bool isLegalNonCheckWithPinned(FastMove m) const {
+        const int from = moveFrom(m);
+        const int to = moveTo(m);
+        const int kSq = pos_.kingSq[pos_.sideToMove];
+        if (from == kSq ||
+            (to == pos_.epSquare && pieceByteType(pos_.board[from]) == Pawn)) {
+            return pos_.isLegalMove(m, cs_);
+        }
+        return (cs_.pinned & squareBB(from)) == 0 ||
+               (g_attackTables.lineBB[kSq][from] & squareBB(to)) != 0;
+    }
+
+    // Zero-memory-read fast path for quiet moves (cs_.checkers == 0, never EP).
+    inline bool isLegalQuietWithPinned(FastMove m) const {
+        const int from = moveFrom(m);
+        const int kSq = pos_.kingSq[pos_.sideToMove];
+        if (from == kSq) {
+            return pos_.isLegalMove(m, cs_);
+        }
+        return (cs_.pinned & squareBB(from)) == 0 ||
+               (g_attackTables.lineBB[kSq][from] & squareBB(moveTo(m))) != 0;
+    }
+
+    bool tryEmitTtMove(ScoredMove &out, bool enforceTacticalOnly, int minGain) {
+        if (ttMove_ == NoFastMove) {
+            return false;
+        }
+        const int from = moveFrom(ttMove_);
+        const int to = moveTo(ttMove_);
+        const uint8_t fromByte = pos_.board[from];
+        const uint8_t toByte = pos_.board[to];
+        const FastPiece promo = movePromo(ttMove_);
+        const bool isEp =
+            toByte == 0 && pieceByteType(fromByte) == Pawn && to == pos_.epSquare;
+        const bool isTac = toByte != 0 || promo != NoPiece || isEp;
+        if (enforceTacticalOnly && !isTac) {
+            return false;
+        }
+        int gain = 0;
+        if (isTac) {
+            if (toByte != 0) {
+                gain += orderingPieceValue(pieceByteType(toByte));
+            } else if (isEp) {
+                gain += orderingPieceValue(Pawn);
+            }
+            if (promo != NoPiece) {
+                gain += orderingPieceValue(promo);
+            }
+        }
+        if (enforceTacticalOnly && gain <= minGain) {
+            return false;
+        }
+        if (!pos_.isPseudoLegalMove(ttMove_)) {
+            return false;
+        }
+        if (cs_.checkers == 0) {
+            if (!isLegalNonCheckLazy(ttMove_)) {
+                return false;
+            }
+        } else {
+            ensurePinned();
+            if (!pos_.isLegalMove(ttMove_, cs_)) {
+                return false;
+            }
+        }
+        out.move = ttMove_;
+        out.meta = static_cast<uint16_t>(
+            (isTac ? FlagTactical : 0u) | (static_cast<uint16_t>(gain) & GainMask));
+        out.score = 2'000'000;
+        return true;
+    }
+
     void generateTacticals() {
         FastMove raw[MaxMoves];
         const int count = pos_.generateTacticalMoves(raw);
+        cur_ = 0;
+        end_ = 0;
+        badBegin_ = MaxMoves;
         for (int i = 0; i < count; ++i) {
             const FastMove m = raw[i];
             if (m == ttMove_) {
@@ -989,45 +1176,38 @@ private:
             const FastPiece promo = movePromo(m);
             const bool isEp = toByte == 0 && fromPt == Pawn && to == pos_.epSquare;
             const bool isCapture = toByte != 0 || isEp;
-            const int gain = computeCaptureGain(pos_, m);
+            const int promoBonus = promo != NoPiece ? orderingPieceValue(promo) : 0;
 
             if (isCapture) {
                 const int targetVal =
                     toByte != 0 ? orderingPieceValue(toPt) : orderingPieceValue(Pawn);
                 const int fromVal = orderingPieceValue(fromPt);
-                const int promoBonus = promo != NoPiece ? orderingPieceValue(promo) : 0;
+                const int gain = targetVal + promoBonus;
                 const int capHist =
                     state_.mem != nullptr
                         ? state_.mem->captureHistory[fromByte & 15][to]
                                                     [isEp ? Pawn : toPt]
                         : 0;
-                if (targetVal >= fromVal) {
-                    good_[goodCount_++] = {
-                        m, static_cast<int16_t>(gain), FlagTactical,
-                        1'000'000 + 16 * targetVal - fromVal + promoBonus + capHist / 16};
-                } else {
-                    const int see = seeValueFast(pos_, m);
-                    if (see >= 0) {
-                        good_[goodCount_++] = {
-                            m, static_cast<int16_t>(gain), FlagTactical,
-                            1'000'000 + 16 * targetVal - fromVal + promoBonus + capHist / 16};
-                    } else {
-                        bad_[badCount_++] = {
-                            m, static_cast<int16_t>(see),
-                            static_cast<uint8_t>(FlagTactical | FlagLosing),
-                            -200'000 + see};
-                    }
-                }
+                const uint16_t seeFlag = targetVal < fromVal ? FlagNeedsSee : 0u;
+                moves_[end_++] = {
+                    m,
+                    static_cast<uint16_t>(FlagTactical | seeFlag |
+                                          (static_cast<uint16_t>(gain) & GainMask)),
+                    1'000'000 + 16 * targetVal - fromVal + promoBonus + capHist / 16};
             } else {
                 // Quiet promotion.
                 if (promo == Queen) {
-                    good_[goodCount_++] = {
-                        m, static_cast<int16_t>(gain), FlagTactical,
-                        900'000 + orderingPieceValue(promo)};
-                } else {
-                    bad_[badCount_++] = {
-                        m, static_cast<int16_t>(gain), FlagTactical,
-                        -250'000 + orderingPieceValue(promo)};
+                    moves_[end_++] = {
+                        m,
+                        static_cast<uint16_t>(
+                            FlagTactical | (static_cast<uint16_t>(promoBonus) & GainMask)),
+                        900'000 + promoBonus};
+                } else if (!tacticalOnly_) {
+                    moves_[--badBegin_] = {
+                        m,
+                        static_cast<uint16_t>(
+                            FlagTactical | (static_cast<uint16_t>(promoBonus) & GainMask)),
+                        -250'000 + promoBonus};
                 }
             }
         }
@@ -1037,50 +1217,150 @@ private:
         FastMove raw[MaxMoves];
         const int count = pos_.generateQuietMoves(raw);
         const FastColor us = static_cast<FastColor>(pos_.sideToMove);
+        const auto *mainHTable =
+            state_.mem != nullptr ? state_.mem->mainHistory[us] : nullptr;
+        const int16_t (*ch0)[64] = nullptr;
+        const int16_t (*ch1)[64] = nullptr;
+        if (state_.mem != nullptr) {
+            if (ply_ >= 1 && state_.prevToSq[ply_ - 1] >= 0) {
+                const int prevPt =
+                    static_cast<int>(pieceByteType(state_.prevMovedByte[ply_ - 1]));
+                ch0 = state_.mem->contHist[0][prevPt][state_.prevToSq[ply_ - 1]];
+            }
+            if (ply_ >= 2 && state_.prevToSq[ply_ - 2] >= 0) {
+                const int prevPt =
+                    static_cast<int>(pieceByteType(state_.prevMovedByte[ply_ - 2]));
+                ch1 = state_.mem->contHist[1][prevPt][state_.prevToSq[ply_ - 2]];
+            }
+        }
+        cur_ = 0;
+        end_ = 0;
         for (int i = 0; i < count; ++i) {
             const FastMove m = raw[i];
             if (m == ttMove_ || m == killer0_ || m == killer1_ ||
                 m == counterMove_) {
                 continue;
             }
+            if (end_ >= badBegin_) {
+                break;
+            }
             const int from = moveFrom(m);
             const int to = moveTo(m);
-            const FastPiece pt = pieceByteType(pos_.board[from]);
-            const int mainH =
-                state_.mem != nullptr ? state_.mem->mainHistory[us][from][to] : 0;
-            const int contH = readContinuationHistory(state_, ply_, pt, to);
-            quiets_[quietCount_++] = {m, 0, 0, mainH + contH};
+            const int pt = static_cast<int>(pieceByteType(pos_.board[from]));
+            int score = mainHTable != nullptr ? mainHTable[from][to] : 0;
+            if (ch0 != nullptr) {
+                score += ch0[pt][to];
+            }
+            if (ch1 != nullptr) {
+                score += ch1[pt][to];
+            }
+            moves_[end_++] = {m, 0, score};
         }
+        partialInsertionSort(moves_, moves_ + end_, -3500 * std::max(1, depth_));
+    }
+
+    void generateEvasions() {
+        FastMove raw[MaxMoves];
+        const int count = pos_.generateEvasions(raw, cs_);
+        const FastColor us = static_cast<FastColor>(pos_.sideToMove);
+        cur_ = 0;
+        end_ = 0;
+        for (int i = 0; i < count; ++i) {
+            const FastMove m = raw[i];
+            if (m == ttMove_) {
+                continue;
+            }
+            const int from = moveFrom(m);
+            const int to = moveTo(m);
+            const uint8_t fromByte = pos_.board[from];
+            const uint8_t toByte = pos_.board[to];
+            const FastPiece fromPt = pieceByteType(fromByte);
+            const FastPiece toPt = pieceByteType(toByte);
+            const FastPiece promo = movePromo(m);
+            const bool isEp = toByte == 0 && fromPt == Pawn && to == pos_.epSquare;
+            const bool isCapture = toByte != 0 || isEp;
+            const int promoBonus = promo != NoPiece ? orderingPieceValue(promo) : 0;
+
+            if (isCapture) {
+                const int targetVal =
+                    toByte != 0 ? orderingPieceValue(toPt) : orderingPieceValue(Pawn);
+                const int fromVal = orderingPieceValue(fromPt);
+                const int gain = targetVal + promoBonus;
+                const int capHist =
+                    state_.mem != nullptr
+                        ? state_.mem->captureHistory[fromByte & 15][to]
+                                                    [isEp ? Pawn : toPt]
+                        : 0;
+                if (targetVal >= fromVal || seeGe(pos_, m, 0)) {
+                    moves_[end_++] = {
+                        m,
+                        static_cast<uint16_t>(
+                            FlagTactical | (static_cast<uint16_t>(gain) & GainMask)),
+                        1'000'000 + 16 * targetVal - fromVal + promoBonus + capHist / 16};
+                } else {
+                    moves_[end_++] = {
+                        m,
+                        static_cast<uint16_t>(
+                            FlagTactical | FlagLosing |
+                            (static_cast<uint16_t>(gain) & GainMask)),
+                        -200'000 + targetVal - fromVal};
+                }
+            } else if (promo != NoPiece) {
+                const int score = promo == Queen ? (900'000 + promoBonus)
+                                                 : (-250'000 + promoBonus);
+                moves_[end_++] = {
+                    m,
+                    static_cast<uint16_t>(
+                        FlagTactical | (static_cast<uint16_t>(promoBonus) & GainMask)),
+                    score};
+            } else {
+                int score = 0;
+                if (m == killer0_) {
+                    score = 800'000;
+                } else if (m == killer1_) {
+                    score = 799'000;
+                } else if (m == counterMove_) {
+                    score = 798'000;
+                } else {
+                    const int mainH = state_.mem != nullptr
+                                          ? state_.mem->mainHistory[us][from][to]
+                                          : 0;
+                    const int contH = readContinuationHistory(state_, ply_, fromPt, to);
+                    score = mainH + contH;
+                }
+                moves_[end_++] = {m, 0, score};
+            }
+        }
+        insertionSortAll(moves_, moves_ + end_);
     }
 
     const FastBoard &pos_;
-    const CheckState &cs_;
+    CheckState cs_{};
     const SearchState &state_;
     int ply_ = 0;
+    int depth_ = 0;
     FastMove ttMove_ = NoFastMove;
     FastMove killer0_ = NoFastMove;
     FastMove killer1_ = NoFastMove;
     FastMove counterMove_ = NoFastMove;
     bool tacticalOnly_ = false;
+    bool pinnedReady_ = false;
     Stage stage_ = StageTtMove;
 
-    ScoredMove good_[MaxMoves];
-    ScoredMove quiets_[MaxMoves];
-    ScoredMove bad_[MaxMoves];
-    int goodCount_ = 0;
-    int goodIdx_ = 0;
-    int quietCount_ = 0;
-    int quietIdx_ = 0;
-    int badCount_ = 0;
-    int badIdx_ = 0;
+    ScoredMove moves_[MaxMoves];
+    int cur_ = 0;
+    int end_ = 0;
+    int badBegin_ = MaxMoves;
 };
 
 // ---------------------------------------------------------------------------
 // Quiescence & Negamax Search.
 // ---------------------------------------------------------------------------
 
+constexpr Bitboard CheckersUnknown = ~Bitboard{0};
+
 int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
-               bool pvNode, const CheckState *precomputedCs,
+               bool pvNode, Bitboard precomputedCheckers,
                SearchState &state) {
     if (limitsReached(state)) {
         return 0;
@@ -1090,9 +1370,10 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
     }
 
     const FastColor side = static_cast<FastColor>(pos.sideToMove);
-    const CheckState cs =
-        precomputedCs != nullptr ? *precomputedCs : pos.computeCheckState();
-    const bool inCheck = cs.checkers != 0;
+    const Bitboard checkers =
+        precomputedCheckers != CheckersUnknown ? precomputedCheckers
+                                               : pos.computeCheckers();
+    const bool inCheck = checkers != 0;
 
     if (isPathDraw(pos, state, ply, inCheck)) {
         return 0;
@@ -1148,17 +1429,13 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
     FastMove bestMove = NoFastMove;
     bool anyLegal = false;
 
-    MovePicker picker(pos, cs, state, ply, ttMove, /*tacticalOnly=*/!inCheck);
+    MovePicker picker(pos, checkers, state, ply, /*depth=*/0, ttMove,
+                      /*tacticalOnly=*/!inCheck);
     ScoredMove sm;
-    while (picker.next(sm)) {
+    while (picker.next(sm, inCheck ? -1 : (alpha - best - DeltaPruningMargin))) {
         const FastMove move = sm.move;
-        if (!inCheck) {
-            if ((sm.flags & FlagLosing) != 0) {
-                continue;
-            }
-            if (best + sm.seeOrGain + DeltaPruningMargin <= alpha) {
-                continue;
-            }
+        if (!inCheck && sm.isLosing()) {
+            continue;
         }
 
         anyLegal = true;
@@ -1168,9 +1445,8 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
             CHESSGUI_PREFETCH(&state.table[pos.hash & state.tableMask]);
         }
         pushLazyNnueMove(move, undo, side, ply, state);
-        const CheckState childCs = pos.computeCheckState();
         const int score = -quiescence(pos, depth - 1, -beta, -alpha, ply + 1,
-                                      pvNode, &childCs, state);
+                                      pvNode, CheckersUnknown, state);
         pos.unmakeMove(move, undo);
 
         if (state.stopped) {
@@ -1203,11 +1479,11 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
 }
 
 int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
-            int ply, bool pvNode, const CheckState *precomputedCs,
+            int ply, bool pvNode, Bitboard precomputedCheckers,
             int extensionsUsed, SearchState &state) {
     if (depth <= 0 || ply >= MaxSearchPly) {
         return quiescence(pos, quiescenceDepth, alpha, beta, ply, pvNode,
-                          precomputedCs, state);
+                          precomputedCheckers, state);
     }
 
     if (limitsReached(state)) {
@@ -1218,9 +1494,10 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
     }
 
     const FastColor side = static_cast<FastColor>(pos.sideToMove);
-    const CheckState cs =
-        precomputedCs != nullptr ? *precomputedCs : pos.computeCheckState();
-    const bool inCheck = cs.checkers != 0;
+    const Bitboard checkers =
+        precomputedCheckers != CheckersUnknown ? precomputedCheckers
+                                               : pos.computeCheckers();
+    const bool inCheck = checkers != 0;
 
     if (isPathDraw(pos, state, ply, inCheck)) {
         return 0;
@@ -1299,7 +1576,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         const int razorMargin = 300 + 250 * depth;
         if (eval + razorMargin <= alpha) {
             const int q = quiescence(pos, quiescenceDepth, alpha, alpha + 1,
-                                     ply, false, &cs, state);
+                                     ply, false, Bitboard{0}, state);
             if (state.stopped) {
                 return 0;
             }
@@ -1316,41 +1593,41 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         const int R = 3 + depth / 6 + std::min((eval - beta) / 200, 3);
         const int nextDepth = std::max(0, depth - R);
         FastNullUndo nullUndo;
-        if (pos.makeNullMove(nullUndo)) {
-            pushLazyNnueNullMove(ply, state);
-            const int prevLastNull = state.lastNullKeyIndex;
-            state.nullMove = true;
-            state.lastNullKeyIndex = state.rootKeyIndex + ply;
-            state.prevMovedByte[ply] = 0;
-            state.prevToSq[ply] = -1;
-            const int nullScore =
-                -negamax(pos, nextDepth, quiescenceDepth, -beta, -beta + 1,
-                         ply + 1, false, nullptr, extensionsUsed, state);
-            state.nullMove = false;
-            state.lastNullKeyIndex = prevLastNull;
-            pos.unmakeNullMove(nullUndo);
+        pos.makeNullMoveUnchecked(nullUndo);
+        pushLazyNnueNullMove(ply, state);
+        const int prevLastNull = state.lastNullKeyIndex;
+        state.nullMove = true;
+        state.lastNullKeyIndex = state.rootKeyIndex + ply;
+        state.prevMovedByte[ply] = 0;
+        state.prevToSq[ply] = -1;
+        // Opponent cannot be in check immediately after a null move.
+        const int nullScore =
+            -negamax(pos, nextDepth, quiescenceDepth, -beta, -beta + 1,
+                     ply + 1, false, Bitboard{0}, extensionsUsed, state);
+        state.nullMove = false;
+        state.lastNullKeyIndex = prevLastNull;
+        pos.unmakeNullMove(nullUndo);
+        if (state.stopped) {
+            return 0;
+        }
+        if (nullScore >= beta) {
+            const int safeScore =
+                nullScore >= MateThreshold ? beta : nullScore;
+            if (depth < 10 && pos.nonPawnCount[side] > 1) {
+                return safeScore;
+            }
+            // Verification search with null-move disabled for a subtree.
+            const int prevNmpMinPly = state.nmpMinPly;
+            state.nmpMinPly = ply + nextDepth * 3 / 4 + 1;
+            const int verifyScore =
+                negamax(pos, nextDepth, quiescenceDepth, beta - 1, beta,
+                        ply, false, Bitboard{0}, extensionsUsed, state);
+            state.nmpMinPly = prevNmpMinPly;
             if (state.stopped) {
                 return 0;
             }
-            if (nullScore >= beta) {
-                const int safeScore =
-                    nullScore >= MateThreshold ? beta : nullScore;
-                if (depth < 10 && pos.nonPawnCount[side] > 1) {
-                    return safeScore;
-                }
-                // Verification search with null-move disabled for a subtree.
-                const int prevNmpMinPly = state.nmpMinPly;
-                state.nmpMinPly = ply + nextDepth * 3 / 4 + 1;
-                const int verifyScore =
-                    negamax(pos, nextDepth, quiescenceDepth, beta - 1, beta,
-                            ply, false, &cs, extensionsUsed, state);
-                state.nmpMinPly = prevNmpMinPly;
-                if (state.stopped) {
-                    return 0;
-                }
-                if (verifyScore >= beta) {
-                    return safeScore;
-                }
+            if (verifyScore >= beta) {
+                return safeScore;
             }
         }
     }
@@ -1363,16 +1640,17 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
     int quietsSearched = 0;
     FastMove searchedQuiets[MaxMoves];
     int searchedQuietCount = 0;
-    FastMove searchedCaptures[MaxMoves];
+    FastMove searchedCaptures[64];
     int searchedCaptureCount = 0;
 
-    MovePicker picker(pos, cs, state, ply, ttMove, /*tacticalOnly=*/false);
+    MovePicker picker(pos, checkers, state, ply, depth, ttMove,
+                      /*tacticalOnly=*/false);
     ScoredMove sm;
     while (picker.next(sm)) {
         anyLegal = true;
         const FastMove move = sm.move;
-        const bool tactical = (sm.flags & FlagTactical) != 0;
-        const bool losing = (sm.flags & FlagLosing) != 0;
+        const bool tactical = sm.isTactical();
+        const bool losing = sm.isLosing();
         const int from = moveFrom(move);
         const int to = moveTo(move);
         const uint8_t movedByte = pos.board[from];
@@ -1404,7 +1682,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
                 }
             } else if (losing && depth <= 3) {
                 // SEE pruning of losing captures at shallow depths.
-                if (sm.seeOrGain < -80 * depth * depth) {
+                if (!seeGe(pos, move, -80 * depth * depth)) {
                     continue;
                 }
             }
@@ -1417,7 +1695,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
             }
         } else if (pos.board[to] != 0 ||
                    (movedPt == Pawn && to == pos.epSquare)) {
-            if (searchedCaptureCount < MaxMoves) {
+            if (searchedCaptureCount < 64) {
                 searchedCaptures[searchedCaptureCount++] = move;
             }
         }
@@ -1431,8 +1709,8 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         state.prevMovedByte[ply] = movedByte;
         state.prevToSq[ply] = static_cast<int8_t>(to);
 
-        const CheckState childCs = pos.computeCheckState();
-        const bool givesCheck = childCs.checkers != 0;
+        const Bitboard childCheckers = pos.computeCheckers();
+        const bool givesCheck = childCheckers != 0;
 
         int extension = 0;
         if (givesCheck && !inCheck && extensionsUsed < MaxCheckExtensions &&
@@ -1470,19 +1748,19 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         int score = 0;
         if (movesSearched == 0) {
             score = -negamax(pos, newDepth, quiescenceDepth, -beta, -alpha,
-                             ply + 1, pvNode, &childCs, nextExt, state);
+                             ply + 1, pvNode, childCheckers, nextExt, state);
         } else {
             score = -negamax(pos, newDepth - reduction, quiescenceDepth,
-                             -alpha - 1, -alpha, ply + 1, false, &childCs,
+                             -alpha - 1, -alpha, ply + 1, false, childCheckers,
                              nextExt, state);
             if (reduction > 0 && score > alpha && !state.stopped) {
                 score = -negamax(pos, newDepth, quiescenceDepth, -alpha - 1,
-                                 -alpha, ply + 1, false, &childCs, nextExt,
+                                 -alpha, ply + 1, false, childCheckers, nextExt,
                                  state);
             }
             if (pvNode && score > alpha && score < beta && !state.stopped) {
                 score = -negamax(pos, newDepth, quiescenceDepth, -beta, -alpha,
-                                 ply + 1, true, &childCs, nextExt, state);
+                                 ply + 1, true, childCheckers, nextExt, state);
             }
         }
 
@@ -1786,18 +2064,18 @@ RootIterationResult searchRootIteration(FastBoard &pos,
         pushLazyNnueMove(move, undo, rootSide, 0, state);
         state.prevMovedByte[0] = movedByte;
         state.prevToSq[0] = static_cast<int8_t>(to);
-        const CheckState childCs = pos.computeCheckState();
+        const Bitboard childCheckers = pos.computeCheckers();
 
         int score = 0;
         if (i == 0) {
             score = -negamax(pos, depth - 1, quiescenceDepth, -beta, -alpha,
-                             1, true, &childCs, 0, state);
+                             1, true, childCheckers, 0, state);
         } else {
             score = -negamax(pos, depth - 1, quiescenceDepth, -alpha - 1,
-                             -alpha, 1, false, &childCs, 0, state);
+                             -alpha, 1, false, childCheckers, 0, state);
             if (score > alpha && score < beta && !state.stopped) {
                 score = -negamax(pos, depth - 1, quiescenceDepth, -beta,
-                                 -alpha, 1, true, &childCs, 0, state);
+                                 -alpha, 1, true, childCheckers, 0, state);
             }
         }
         pos.unmakeMove(move, undo);
@@ -2048,7 +2326,9 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
 
     const CheckState rootCs = rootBoard.computeCheckState();
     FastMove pseudoMoves[MaxMoves];
-    const int pseudoCount = rootBoard.generatePseudoLegalMoves(pseudoMoves);
+    const int pseudoCount = rootCs.checkers != 0
+                                ? rootBoard.generateEvasions(pseudoMoves, rootCs)
+                                : rootBoard.generatePseudoLegalMoves(pseudoMoves);
     FastMove legalMoves[MaxMoves];
     int moveScores[MaxMoves];
     int moveCount = 0;
@@ -2118,7 +2398,7 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                         ttGen, control, activeNnue.get(), clearEpoch);
         const int best =
             quiescence(rootBoard, quiescenceDepth, -SearchInfinity,
-                       SearchInfinity, 0, true, &rootCs, state);
+                       SearchInfinity, 0, true, rootCs.checkers, state);
         result.nodes = state.nodes;
         result.aborted = state.stopped;
         if (state.stopped) {
@@ -2566,7 +2846,9 @@ std::vector<HeuristicEval::ScoredRootMove> HeuristicEval::scoreRootMoves(
 
     const CheckState rootCs = rootBoard.computeCheckState();
     FastMove pseudoMoves[MaxMoves];
-    const int pseudoCount = rootBoard.generatePseudoLegalMoves(pseudoMoves);
+    const int pseudoCount = rootCs.checkers != 0
+                                ? rootBoard.generateEvasions(pseudoMoves, rootCs)
+                                : rootBoard.generatePseudoLegalMoves(pseudoMoves);
 
     const std::vector<quint64> preRootKeys = collectPreRootRepetitionKeys(rules);
     const std::shared_ptr<const Nnue::Network> activeNnue =
@@ -2617,11 +2899,11 @@ std::vector<HeuristicEval::ScoredRootMove> HeuristicEval::scoreRootMoves(
         pushLazyNnueMove(move, undo, side, 0, state);
         state.prevMovedByte[0] = movedByte;
         state.prevToSq[0] = static_cast<int8_t>(to);
-        const CheckState childCs = rootBoard.computeCheckState();
+        const Bitboard childCheckers = rootBoard.computeCheckers();
 
         const int score =
             -negamax(rootBoard, depth - 1, quiescenceDepth, -SearchInfinity,
-                     SearchInfinity, 1, true, &childCs, 0, state);
+                     SearchInfinity, 1, true, childCheckers, 0, state);
         rootBoard.unmakeMove(move, undo);
 
         if (state.stopped) {

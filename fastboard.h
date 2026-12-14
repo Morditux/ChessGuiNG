@@ -16,6 +16,10 @@
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
+#if defined(CHESSGUI_USE_PEXT) && (defined(__BMI2__) || (defined(_MSC_VER) && defined(__AVX2__)))
+#include <immintrin.h>
+#define CHESSGUI_FASTBOARD_PEXT 1
+#endif
 
 namespace HeuristicSearch {
 
@@ -169,6 +173,8 @@ struct AttackTables {
     std::array<Bitboard, 64> fileLine{};
     std::array<Bitboard, 64> diagLine{};
     std::array<Bitboard, 64> antiDiagLine{};
+    std::array<Bitboard, 64> pseudoBishop{};
+    std::array<Bitboard, 64> pseudoRook{};
     std::array<std::array<Bitboard, 64>, 64> betweenBB{};
     std::array<std::array<Bitboard, 64>, 64> lineBB{};
 };
@@ -193,14 +199,34 @@ extern const MagicTables &g_magicTables;
     return g_attackTables;
 }
 
+[[nodiscard]] constexpr bool isUsingBmi2Pext() {
+#if defined(CHESSGUI_FASTBOARD_PEXT)
+    return true;
+#else
+    return false;
+#endif
+}
+
+// Runtime check: true on x86-64 CPUs with fast hardware BMI2 PEXT
+// (Intel Haswell+ and AMD Zen 3+; excludes slow microcoded AMD Zen 1/2).
+[[nodiscard]] bool hasFastBmi2Pext();
+
 [[nodiscard]] inline Bitboard bishopAttacks(int sq, Bitboard occ) {
     const MagicEntry &m = g_magicTables.bishop[sq];
+#if defined(CHESSGUI_FASTBOARD_PEXT)
+    return m.attacks[_pext_u64(occ, m.mask)];
+#else
     return m.attacks[((occ & m.mask) * m.magic) >> m.shift];
+#endif
 }
 
 [[nodiscard]] inline Bitboard rookAttacks(int sq, Bitboard occ) {
     const MagicEntry &m = g_magicTables.rook[sq];
+#if defined(CHESSGUI_FASTBOARD_PEXT)
+    return m.attacks[_pext_u64(occ, m.mask)];
+#else
     return m.attacks[((occ & m.mask) * m.magic) >> m.shift];
+#endif
 }
 
 [[nodiscard]] inline Bitboard queenAttacks(int sq, Bitboard occ) {
@@ -267,7 +293,11 @@ struct FastBoard {
 
     // Repetition key matching Rules::repetitionKey() (drops EP file unless a
     // legal en passant capture is actually available).
-    [[nodiscard]] quint64 repetitionHash() const;
+    [[nodiscard]] inline quint64 repetitionHash() const {
+        return epSquare < 0 ? hash : repetitionHashWithEp();
+    }
+    [[nodiscard]] quint64 repetitionHashWithEp() const;
+    [[nodiscard]] bool isEnPassantLegal(int from) const;
 
     [[nodiscard]] bool isSquareAttackedOcc(int sq, FastColor by,
                                            Bitboard occ) const;
@@ -279,6 +309,8 @@ struct FastBoard {
                isSquareAttacked(kingSq[color], oppositeColor(color));
     }
 
+    [[nodiscard]] Bitboard computeCheckers() const;
+    [[nodiscard]] Bitboard computePinned(Bitboard checkers) const;
     [[nodiscard]] CheckState computeCheckState() const;
     [[nodiscard]] bool isPseudoLegalMove(FastMove move) const;
     [[nodiscard]] bool isLegalMove(FastMove move, const CheckState &cs) const;
@@ -287,6 +319,7 @@ struct FastBoard {
     int generatePseudoLegalMoves(FastMove *moves) const;
     int generateTacticalMoves(FastMove *moves) const;
     int generateQuietMoves(FastMove *moves) const;
+    int generateEvasions(FastMove *moves, const CheckState &cs) const;
 
     // Applies a known-legal move without checking king safety.
     void makeMoveUnchecked(FastMove move, FastUndo &undo,
@@ -295,13 +328,21 @@ struct FastBoard {
     bool makeMove(FastMove move, FastUndo &undo);
     void unmakeMove(FastMove move, const FastUndo &undo);
 
+    void makeNullMoveUnchecked(FastNullUndo &undo);
     bool makeNullMove(FastNullUndo &undo);
     void unmakeNullMove(const FastNullUndo &undo);
 
     [[nodiscard]] bool hasAnyLegalMove() const;
 };
 
+constexpr std::array<int, 7> SeePieceValues = {0, 100, 320, 330, 500, 900, 20000};
+
+[[nodiscard]] constexpr int seePieceValue(FastPiece pt) {
+    return SeePieceValues[static_cast<std::size_t>(pt)];
+}
+
 [[nodiscard]] int seeValueFast(const FastBoard &pos, FastMove move);
+[[nodiscard]] bool seeGe(const FastBoard &pos, FastMove move, int threshold = 0);
 
 } // namespace HeuristicSearch
 
