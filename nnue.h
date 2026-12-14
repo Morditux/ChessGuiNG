@@ -142,8 +142,22 @@ struct DirtyUpdate {
     const HeuristicSearch::FastUndo &undo,
     HeuristicSearch::FastColor movingColor);
 
+// Selectable SIMD backend for diagnostics and cross-backend unit tests.
+enum class SimdBackend {
+    Auto,
+    Scalar,
+    Sse41,
+    Avx2,
+    Avx512,
+    Avx512Vnni,
+    Neon
+};
+
+// Returns true when `backend` is compiled in and supported by the host CPU.
+[[nodiscard]] bool isSimdBackendSupported(SimdBackend backend);
+
 // Returns the name of the runtime-selected SIMD backend
-// ("AVX2", "SSE4.1", "NEON-DotProd", "NEON", or "Scalar").
+// ("AVX-512-VNNI", "AVX-512", "AVX2", "SSE4.1", "NEON-DotProd", "NEON", or "Scalar").
 [[nodiscard]] const char *activeSimdBackend();
 
 class Network {
@@ -177,6 +191,15 @@ public:
                            const DirtyUpdate &update,
                            Accumulator &dst) const;
 
+    // Applies a chain of consecutive non-king-moving DirtyUpdates in one merged
+    // pass (cancelling features added and subsequently removed across plies),
+    // avoiding intermediate 3 KiB accumulator reads/writes.
+    void updatePerspectiveMerged(int kingSq, int perspective,
+                                 const Accumulator &src,
+                                 const DirtyUpdate *const *updates,
+                                 int updateCount,
+                                 Accumulator &dst) const;
+
     // Incrementally updates `dst` from `src` given `update` and the resulting
     // board `pos` (needed for king squares if a perspective requires refresh).
     void updateAccumulator(const HeuristicSearch::FastBoard &pos,
@@ -193,6 +216,10 @@ public:
     // Convenience full evaluation from White's perspective in centipawns.
     [[nodiscard]] int evaluateBoard(const HeuristicSearch::FastBoard &pos) const;
     [[nodiscard]] int evaluateRules(const Rules &rules) const;
+
+    // Evaluates `pos` using a specific SIMD backend (for bit-exactness tests).
+    [[nodiscard]] int evaluateBoardWithBackend(
+        const HeuristicSearch::FastBoard &pos, SimdBackend backend) const;
 
     // Feature index for HalfKAv2_hm (exposed for unit tests).
     [[nodiscard]] static int featureIndex(int perspective, int kingFastSq,

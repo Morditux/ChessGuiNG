@@ -26,7 +26,122 @@ private slots:
     void testIncrementalUpdateMatchesFullRefresh();
     void testFinnyTableAndFusedPerspectiveMatchFullRefresh();
     void testSimdBackendAndMultiPlySearch();
+    void testSimdBackendsBitExact();
+    void testMergedLazyUpdatesAndFinnyDualStore();
+    void testEndgameGuardsAndRule50DampingInNnueSearch();
 };
+
+namespace {
+
+bool buildSyntheticNnueFile(QTemporaryFile &synthFile, bool extremeFc0Bias = false) {
+    if (!synthFile.open()) {
+        return false;
+    }
+    auto writeU32 = [&synthFile](std::uint32_t v) {
+        char buf[4] = {
+            static_cast<char>(v & 0xFFu),
+            static_cast<char>((v >> 8) & 0xFFu),
+            static_cast<char>((v >> 16) & 0xFFu),
+            static_cast<char>((v >> 24) & 0xFFu),
+        };
+        return synthFile.write(buf, 4) == 4;
+    };
+    auto writeLeb128Small = [&synthFile, &writeU32](std::size_t count,
+                                                    std::uint32_t seed) {
+        static constexpr char Magic[] = "COMPRESSED_LEB128";
+        if (synthFile.write(Magic, 17) != 17 ||
+            !writeU32(static_cast<std::uint32_t>(count))) {
+            return false;
+        }
+        QByteArray chunk(65536, '\0');
+        std::size_t written = 0;
+        std::uint32_t state = seed;
+        while (written < count) {
+            const std::size_t n =
+                std::min<std::size_t>(static_cast<std::size_t>(chunk.size()),
+                                      count - written);
+            char *dst = chunk.data();
+            for (std::size_t i = 0; i < n; ++i) {
+                state = state * 1664525u + 1013904223u;
+                const int val = static_cast<int>((state >> 26) & 31u) - 16; // [-16, 15]
+                dst[i] = static_cast<char>(val & 0x7F);
+            }
+            if (synthFile.write(dst, static_cast<qint64>(n)) !=
+                static_cast<qint64>(n)) {
+                return false;
+            }
+            written += n;
+        }
+        return true;
+    };
+
+    if (!writeU32(Nnue::ExpectedVersion) || !writeU32(0u)) {
+        return false;
+    }
+    const QByteArray desc("synthetic-test");
+    if (!writeU32(static_cast<std::uint32_t>(desc.size())) ||
+        synthFile.write(desc) != desc.size() ||
+        !writeU32(Nnue::ExpectedFeatureHash)) {
+        return false;
+    }
+
+    if (!writeLeb128Small(Nnue::L1, 1u) ||
+        !writeLeb128Small(
+            static_cast<std::size_t>(Nnue::InputDimensions) * Nnue::L1, 2u) ||
+        !writeLeb128Small(
+            static_cast<std::size_t>(Nnue::InputDimensions) * Nnue::PsqtBuckets, 3u)) {
+        return false;
+    }
+
+    std::array<std::int32_t, Nnue::L2Padded> fc0Bias{};
+    if (extremeFc0Bias) {
+        // Cover negative, zero, positive, int16-boundary and saturated fc0Out values
+        // so vectorized SqrClippedReLU || ClippedReLU is tested across every edge case.
+        fc0Bias = {-50000, -32768, -12000, -4096, -512, -1, 0, 1,
+                   512, 4096, 8191, 8192, 12000, 32767, 50000, 2048};
+    }
+
+    QByteArray fc0W(Nnue::L2Padded * Nnue::L1, '\x01');
+    QByteArray fc1W(Nnue::L3 * Nnue::L2Input, '\x01');
+    QByteArray fc2W(Nnue::L3, '\x01');
+    if (extremeFc0Bias) {
+        std::uint32_t s = 42u;
+        for (char &b : fc0W) {
+            s = s * 1664525u + 1013904223u;
+            b = static_cast<char>(static_cast<int>((s >> 24) & 31u) - 16);
+        }
+        for (char &b : fc1W) {
+            s = s * 1664525u + 1013904223u;
+            b = static_cast<char>(static_cast<int>((s >> 24) & 31u) - 16);
+        }
+        for (char &b : fc2W) {
+            s = s * 1664525u + 1013904223u;
+            b = static_cast<char>(static_cast<int>((s >> 24) & 31u) - 16);
+        }
+    }
+    const QByteArray zeroFc1Bias(Nnue::L3 * 4, '\0');
+
+    for (int s = 0; s < Nnue::LayerStacks; ++s) {
+        if (!writeU32(Nnue::ExpectedStackHash)) {
+            return false;
+        }
+        for (std::int32_t b : fc0Bias) {
+            if (!writeU32(static_cast<std::uint32_t>(b))) {
+                return false;
+            }
+        }
+        if (synthFile.write(fc0W) != fc0W.size() ||
+            synthFile.write(zeroFc1Bias) != zeroFc1Bias.size() ||
+            synthFile.write(fc1W) != fc1W.size() ||
+            !writeU32(0u) ||
+            synthFile.write(fc2W) != fc2W.size()) {
+            return false;
+        }
+    }
+    return synthFile.flush();
+}
+
+} // namespace
 
 void NnueTest::testInvalidFileIsRejected() {
     Nnue::Network net;
@@ -387,6 +502,230 @@ void NnueTest::testSimdBackendAndMultiPlySearch() {
 
     Nnue::unloadActiveNetwork();
     QVERIFY(Nnue::activeNetwork() == nullptr);
+}
+
+void NnueTest::testSimdBackendsBitExact() {
+    const char *fens[] = {
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 4 4",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+    };
+    const Nnue::SimdBackend allBackends[] = {
+        Nnue::SimdBackend::Scalar,
+        Nnue::SimdBackend::Sse41,
+        Nnue::SimdBackend::Avx2,
+        Nnue::SimdBackend::Avx512,
+        Nnue::SimdBackend::Avx512Vnni,
+        Nnue::SimdBackend::Neon,
+    };
+
+    auto verifyNetwork = [&](const Nnue::Network &net) {
+        for (const char *fen : fens) {
+            Rules rules;
+            QVERIFY2(rules.loadFen(QString::fromLatin1(fen)), fen);
+            const HeuristicSearch::FastBoard pos =
+                HeuristicSearch::FastBoard::fromRules(rules);
+            const int scalarScore =
+                net.evaluateBoardWithBackend(pos, Nnue::SimdBackend::Scalar);
+            const int autoScore = net.evaluateBoard(pos);
+            QCOMPARE(autoScore, scalarScore);
+
+            for (const Nnue::SimdBackend backend : allBackends) {
+                if (!Nnue::isSimdBackendSupported(backend)) {
+                    continue;
+                }
+                QCOMPARE(net.evaluateBoardWithBackend(pos, backend), scalarScore);
+            }
+        }
+    };
+
+    // 1. Always test an extreme synthetic network (negative/saturated fc0Out).
+    QTemporaryFile synthFile;
+    QVERIFY(buildSyntheticNnueFile(synthFile, /*extremeFc0Bias=*/true));
+    Nnue::Network synthNet;
+    QString error;
+    QVERIFY2(synthNet.loadFromFile(synthFile.fileName(), &error),
+             qPrintable(error));
+    verifyNetwork(synthNet);
+
+    // 2. Also test the real Stockfish 16 NNUE network when available.
+    const QString realPath = Nnue::findDefaultNetworkPath();
+    if (!realPath.isEmpty()) {
+        Nnue::Network realNet;
+        QVERIFY2(realNet.loadFromFile(realPath, &error), qPrintable(error));
+        verifyNetwork(realNet);
+    }
+}
+
+void NnueTest::testMergedLazyUpdatesAndFinnyDualStore() {
+    QTemporaryFile synthFile;
+    Nnue::Network net;
+    QString error;
+    const QString realPath = Nnue::findDefaultNetworkPath();
+    if (!realPath.isEmpty()) {
+        QVERIFY2(net.loadFromFile(realPath, &error), qPrintable(error));
+    } else {
+        QVERIFY(buildSyntheticNnueFile(synthFile, /*extremeFc0Bias=*/false));
+        QVERIFY2(net.loadFromFile(synthFile.fileName(), &error), qPrintable(error));
+    }
+
+    // 1. Multi-ply merged updates (5 plies, no king moves, including repeated
+    // piece movement and recapture so feature cancellation is exercised).
+    Rules rules;
+    QVERIFY(rules.loadFen(QStringLiteral(
+        "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4")));
+    HeuristicSearch::FastBoard pos = HeuristicSearch::FastBoard::fromRules(rules);
+
+    Nnue::Accumulator rootAcc;
+    net.refreshAccumulator(pos, rootAcc);
+    Nnue::Accumulator seqAcc = rootAcc;
+
+    const char *uciSeq[] = {"b1c3", "d7d6", "c3d5", "f6d5", "c4d5"};
+    std::array<Nnue::DirtyUpdate, 5> updates{};
+    std::array<const Nnue::DirtyUpdate *, 5> updatePtrs{};
+
+    for (int i = 0; i < 5; ++i) {
+        const auto parsed = UciParser::parseMove(QString::fromLatin1(uciSeq[i]));
+        QVERIFY(parsed.has_value());
+        const HeuristicSearch::FastMove fm = HeuristicSearch::toFastMove(*parsed);
+        const auto movingColor =
+            static_cast<HeuristicSearch::FastColor>(pos.sideToMove);
+        HeuristicSearch::FastUndo undo;
+        QVERIFY(pos.makeMove(fm, undo));
+        updates[i] = Nnue::buildDirtyUpdate(fm, undo, movingColor);
+        updatePtrs[i] = &updates[i];
+        Nnue::Accumulator nextSeq;
+        net.updateAccumulator(pos, seqAcc, updates[i], nextSeq);
+        seqAcc = nextSeq;
+    }
+
+    Nnue::Accumulator mergedAcc;
+    for (int p = 0; p < 2; ++p) {
+        net.updatePerspectiveMerged(pos.kingSq[p], p, rootAcc,
+                                    updatePtrs.data(), 5, mergedAcc);
+    }
+    Nnue::Accumulator fullRef;
+    net.refreshAccumulator(pos, fullRef);
+
+    QCOMPARE(mergedAcc.values, seqAcc.values);
+    QCOMPARE(mergedAcc.psqt, seqAcc.psqt);
+    QCOMPARE(mergedAcc.values, fullRef.values);
+    QCOMPARE(mergedAcc.psqt, fullRef.psqt);
+
+    // 2. FinnyTable dual-store on both small (<=8) and large (>8) board diffs
+    // within the same king bucket.
+    Nnue::FinnyTable finny;
+    Nnue::Accumulator accA;
+    net.refreshPerspectiveWithCache(pos, 0, accA, finny);
+    net.refreshPerspectiveWithCache(pos, 1, accA, finny);
+    QCOMPARE(accA.values, fullRef.values);
+    QCOMPARE(accA.psqt, fullRef.psqt);
+
+    // Same king squares (e1/e8) but many pieces changed (>8 feature diff -> chunked dual-store).
+    Rules sparseSameKings;
+    QVERIFY(sparseSameKings.loadFen(
+        QStringLiteral("4k3/pp3ppp/8/8/8/8/PP3PPP/4K3 w - - 0 1")));
+    const HeuristicSearch::FastBoard posB =
+        HeuristicSearch::FastBoard::fromRules(sparseSameKings);
+    Nnue::Accumulator accB;
+    net.refreshPerspectiveWithCache(posB, 0, accB, finny);
+    net.refreshPerspectiveWithCache(posB, 1, accB, finny);
+    Nnue::Accumulator refB;
+    net.refreshAccumulator(posB, refB);
+    QCOMPARE(accB.values, refB.values);
+    QCOMPARE(accB.psqt, refB.psqt);
+}
+
+void NnueTest::testEndgameGuardsAndRule50DampingInNnueSearch() {
+    QTemporaryFile synthFile;
+    QString error;
+    const QString realPath = Nnue::findDefaultNetworkPath();
+    if (!realPath.isEmpty()) {
+        QVERIFY2(Nnue::loadActiveNetwork(realPath, &error), qPrintable(error));
+    } else {
+        QVERIFY(buildSyntheticNnueFile(synthFile, /*extremeFc0Bias=*/false));
+        QVERIFY2(Nnue::loadActiveNetwork(synthFile.fileName(), &error),
+                 qPrintable(error));
+    }
+    QVERIFY(Nnue::activeNetwork() != nullptr);
+
+    HeuristicEval::SearchLimits limits;
+    limits.singleThreaded = true;
+    limits.maxThreads = 1;
+    limits.useNnue = true;
+
+    // 1. Insufficient / unforceable material (K+N+N vs K) must score 0.
+    {
+        Rules knnVsK;
+        QVERIFY(knnVsK.loadFen(QStringLiteral("4k3/8/8/8/8/8/2NN4/4K3 w - - 0 1")));
+        HeuristicEval::clearSearchCache();
+        const auto res = HeuristicEval::search(knnVsK, 0, 0, limits);
+        QCOMPARE(res.centipawns, 0);
+    }
+
+    // 2. Wrong-coloured bishop + rook-pawn ending (light-squared Bf1 + h2 pawn,
+    // promotion square h8 is dark) must score 0 even with NNUE active, while
+    // the right-coloured dark-squared Bg1 + h2 pawn stays winning.
+    {
+        Rules wrongBishop;
+        QVERIFY(wrongBishop.loadFen(
+            QStringLiteral("7k/8/8/8/8/8/7P/5B1K w - - 0 1")));
+        HeuristicEval::clearSearchCache();
+        const auto wrongRes = HeuristicEval::search(wrongBishop, 0, 0, limits);
+        QCOMPARE(wrongRes.centipawns, 0);
+
+        Rules rightBishop;
+        QVERIFY(rightBishop.loadFen(
+            QStringLiteral("7k/8/8/8/8/8/7P/6BK w - - 0 1")));
+        HeuristicEval::clearSearchCache();
+        const auto rightRes = HeuristicEval::search(rightBishop, 0, 0, limits);
+        QVERIFY(rightRes.centipawns != 0);
+    }
+
+    // 3. 3-piece KPK endgame must follow KpkBitbase (win vs draw) in NNUE mode.
+    {
+        Rules kpkWin;
+        QVERIFY(kpkWin.loadFen(QStringLiteral("8/8/8/8/8/4K3/4P3/4k3 w - - 0 1")));
+        HeuristicEval::clearSearchCache();
+        const auto winRes = HeuristicEval::search(kpkWin, 0, 0, limits);
+        QVERIFY2(winRes.centipawns >= 400,
+                 qPrintable(QStringLiteral("Expected KPK win score, got %1")
+                                .arg(winRes.centipawns)));
+
+        Rules kpkDraw;
+        QVERIFY(kpkDraw.loadFen(QStringLiteral("8/8/8/4k3/4P3/4K3/8/8 b - - 0 1")));
+        HeuristicEval::clearSearchCache();
+        const auto drawRes = HeuristicEval::search(kpkDraw, 0, 0, limits);
+        QCOMPARE(drawRes.centipawns, 0);
+    }
+
+    // 4. Rule-50 damping: eval * (200 - halfmoveClock) / 200.
+    {
+        Rules hm0, hm50, hm90;
+        QVERIFY(hm0.loadFen(
+            QStringLiteral("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")));
+        QVERIFY(hm50.loadFen(
+            QStringLiteral("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 50 26")));
+        QVERIFY(hm90.loadFen(
+            QStringLiteral("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 90 46")));
+        HeuristicEval::clearSearchCache();
+        const int s0 = HeuristicEval::search(hm0, 0, 0, limits).centipawns;
+        HeuristicEval::clearSearchCache();
+        const int s50 = HeuristicEval::search(hm50, 0, 0, limits).centipawns;
+        HeuristicEval::clearSearchCache();
+        const int s90 = HeuristicEval::search(hm90, 0, 0, limits).centipawns;
+
+        QCOMPARE(s50, (s0 * 150) / 200);
+        QCOMPARE(s90, (s0 * 110) / 200);
+        if (s0 != 0) {
+            QVERIFY(std::abs(s90) < std::abs(s50));
+            QVERIFY(std::abs(s50) < std::abs(s0));
+        }
+    }
+
+    Nnue::unloadActiveNetwork();
 }
 
 QTEST_GUILESS_MAIN(NnueTest)

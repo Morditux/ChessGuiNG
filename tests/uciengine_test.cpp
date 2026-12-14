@@ -333,7 +333,10 @@ void UciEngineTest::testMainWindowControlButtons() {
     window.showRecommendedMoveCheckBox()->setChecked(true);
     outputWidget->startButton()->click();
     QTRY_COMPARE_WITH_TIMEOUT(window.uciEngine()->state(), UciEngine::State::Analyzing, 2000);
-    QTRY_VERIFY_WITH_TIMEOUT(window.chessBoard()->recommendedMovePreview().has_value(), 2000);
+    // Wait for the mock UCI engine's analysis line (rather than an earlier
+    // heuristic/NNUE preview computed before the engine started analyzing).
+    QTRY_VERIFY_WITH_TIMEOUT(outputWidget->depth() > 0 &&
+                             window.chessBoard()->recommendedMovePreview().has_value(), 2000);
     const auto recommendedMove = window.chessBoard()->recommendedMovePreview();
     QVERIFY(recommendedMove.has_value());
     QCOMPARE(recommendedMove->from, (Rules::Position{6, 3}));

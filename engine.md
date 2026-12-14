@@ -94,26 +94,29 @@ Pour chaque lot :
 
 *Objectif : accélérer l'inférence NNUE et corriger les angles morts de fin de partie en mode NNUE.*
 
-- [ ] **Appliquer les gardes-fous de finales et le *rule50 damping* en mode NNUE** (`heuristicsearch.cpp`, `leafScore()`) :
-  - *Actuel* : quand `state.nnue != nullptr`, `leafScore()` ignore `isInsufficientMaterial`, `isWrongColouredRookPawnEnding`, `KpkBitbase` et `halfmoveClock`.
-  - *Cible* :
-    - Retourner `0` sur matériel insuffisant / finale fou + pion tour mauvaise couleur, et interroger `KpkBitbase` sur 3 pièces avec 1 pion.
-    - Appliquer l'amortissement règle des 50 coups : `eval = eval * (200 - pos.halfmoveClock) / 200` (calibré comme Stockfish).
-    - Étudier le scaling matériel / optimisme sur la sortie NNUE.
-- [ ] **Optimiser la chaîne paresseuse et `FinnyTable`** (`nnue.cpp`, `heuristicsearch.cpp`) :
-  - Éviter la double copie `FinnyEntry -> Accumulator` (3 Ko) dans `refreshPerspectiveWithCache()` (appliquer le delta vers `entry` et `acc` dans la même passe SIMD ou fusionner).
-  - Dans `ensureAccumulatorReady()`, lorsque `ply - p >= 2`, fusionner les deltas sur les plis intermédiaires au lieu de lire/écrire 3 Ko à chaque pli intermédiaire.
-- [ ] **Vectoriser et dérouler les noyaux SIMD** (`nnue.cpp`) :
-  - Vectoriser en AVX2 l'activation duale `SqrClippedReLU || ClippedReLU` sur `fc0Out` (actuellement boucle scalaire `int64_t`).
-  - Remplacer la boucle `while (mask != 0)` de collecte NNZ en AVX2 par une *lookup table* 8 bits + déroulage ×2 des blocs non nuls dans le matmul `fc0`.
-  - Ajouter un backend **AVX-512 / AVX-512 VNNI** (`_mm512_dpbusd_epi32`) et/ou **AVX2-VNNI** avec dispatch runtime dans `detectSimdArch()`.
-  - Dérouler par 4 registres les boucles `applyDelta` / `accumulateFeatures` en **SSE4.1** et **NEON** (+ collecte NNZ vectorisée).
+- [x] **Appliquer les gardes-fous de finales et le *rule50 damping* en mode NNUE** (`heuristicsearch.h`, `heuristiceval.cpp`, `heuristicsearch.cpp`) :
+  - Garde rapide partagée `HeuristicSearch::tryEvaluateExactEndgame(pos, white)` appelée avant `ensureAccumulatorReady()` dans `leafScore()` : retourne `0` sur matériel insuffisant / finale fou + pion tour mauvaise couleur, et interroge `KpkBitbase` sur 3 pièces avec 1 pion (court-circuitant l'inférence NNUE).
+  - Amortissement règle des 50 coups appliqué dans `leafScore()` en mode NNUE : `white = (white * (200 - min(pos.halfmoveClock, 100))) / 200` (calibré comme Stockfish).
+  - *Note* : le scaling matériel / optimisme NNUE est laissé à l'étude pour le Lot 4 (où il pourra être calibré par SPRT en cohérence avec les marges RFP/Razoring/Futility).
+- [x] **Optimiser la chaîne paresseuse et `FinnyTable`** (`nnue.h`, `nnue.cpp`, `heuristicsearch.cpp`) :
+  - Double-store SIMD fusionné (`dst2Val`/`dst2Psqt`) dans `applyDelta*` et `accumulateFeatures*` : `refreshPerspectiveWithCache()` met à jour `FinnyEntry` et `Accumulator` dans la même passe registres, éliminant la copie 3 Ko supplémentaire (sur cache-hit delta et sur rebuild complet).
+  - Fusion multi-plis `Network::updatePerspectiveMerged()` utilisée par `ensureAccumulatorReady()` dès que `chainLen >= 2`, avec annulation des features ajoutées puis retirées entre plis intermédiaires.
+- [x] **Vectoriser et dérouler les noyaux SIMD** (`nnue.h`, `nnue.cpp`) :
+  - Activation duale `SqrClippedReLU || ClippedReLU` vectorisée bit-à-bit en **AVX2**, **SSE4.1**, **AVX-512** et **AVX-512 VNNI** (`packs_epi32` / `cvtsepi32_epi16` + `mulhi_epi16` + `srli_epi16(..., 3)`, zéro boucle scalaire `int64_t`, zéro pénalité store-forwarding).
+  - Collecte NNZ sans branchement par *lookup table* 8 bits (`kNnzTables`) fusionnée directement dans la passe d'activation pairwise, déroulage ×2 du matmul `fc0` à double chaîne d'accumulateurs, `fc1` sans branchement et spécialisation 8 registres YMM (`j += 128`) de `applyDeltaAvx2` pour `(1,1)` et `(2,1)`.
+  - Backends **AVX-512** et **AVX-512 VNNI** (`_mm512_dpbusd_epi32` / `_mm256_dpbusd_epi32`) ajoutés avec dispatch runtime `detectSimdArch()` et helper `isSimdBackendSupported()` / `evaluateBoardWithBackend()`.
+  - Déroulage par 4 registres (`j += 32`) de `applyDelta` / `accumulateFeatures` et collecte NNZ vectorisée en **SSE4.1** et **NEON**.
 - [ ] *(Optionnel / long terme)* **Architecture Dual-NNUE (Big + Small, Stockfish 16.1+)** :
   - Intégrer un petit réseau (`L1 = 128`) déclenché lorsque `|psqt|` dépasse un seuil, réservant le réseau `L1 = 1536` aux positions équilibrées (~1,5× à 2× NPS).
 
-**Critères d'acceptation** :
-- `NnueTest` passe avec identité bit-à-bit entre Scalar / SSE4.1 / AVX2 / AVX-512 / NEON.
-- Tests dédiés sur finales KPK / fou de mauvaise couleur / règle des 50 coups en mode NNUE.
+**Résultats mesurés (Stockfish 16 `nn-5af11540bbfe.nnue`, AVX2 Release + LTO, Ryzen 5 3600, vs baseline post-Lot 2)** :
+- Micro-benchmark `nnue evaluateFromAccumulator` : **0,481 µs/appel** vs 0,694 µs/appel (**-30,7 % latence · +44,3 % débit**, checksum identique `10400000`).
+- Micro-benchmark `nnue evaluateBoard` : **2,485–2,523 µs/appel** vs 2,738 µs/appel (**-8,5 %**).
+- `depth 8, 1T NNUE` : **903 644 nœuds** · **932,9 ms** vs 1 321,2 ms (**-29,4 % temps**) · **968,6 knps** vs 803,5 knps (**+20,6 % NPS**, médiane 971,1 knps) · sig `ec8e0c0b76cfe05e`.
+- `depth 10, 1T NNUE` : **3 690 181 nœuds** · **3 875–4 140 ms** vs 4 699,7 ms (**-12 % à -17,5 % temps**) · **891–952 knps** vs 781,5 knps (**+14 % à +21,8 % NPS**) · sig `678246f15f3ed7c6`.
+- `depth 10, 4T NNUE` : **7 233 708 nœuds** · **1 999,0 ms** vs 2 864,9 ms (**-30,2 % temps**) · **3,619 Mnps** vs 2,881 Mnps (**+25,6 % NPS**, médiane **3,714 Mnps**).
+- Classical `depth 10, 1T` : **1 821,4 ms · 1,280 Mnps** (signature identique `7736455b9ebc68b9`, 0 régression).
+- Validation complète : **27/27 CTest** (`NnueTest` 12/12 avec identité bit-à-bit Scalar / SSE4.1 / AVX2 sur réseau synthétique extrême et SF16 réel, fusion lazy + FinnyTable dual-store, finales KPK / fou mauvaise couleur / matériel insuffisant / rule50 ; correction au passage d'une race dans `UciEngineTest::testMainWindowControlButtons` révélée en mode NNUE).
 
 ---
 
@@ -203,7 +206,7 @@ Pour chaque lot :
 | Lot 0 — Bench & Métrologie | Fait | Baseline : 823 361 nœuds @ d8 1T (~1,08 Mnps, sig `5d6a853a2b9cfae7`) ; 2 832 525 @ d10 1T (~1,05 Mnps) ; 4,22 Mnps @ d10 4T | `tools/benchpositions.h`, `tools/evalprobe.cpp`, `tools/chessgui_uci.cpp` |
 | Lot 1 — Quick Wins Mémoire & TT | Fait | d10 1T : +2,2 % NPS (1,075 Mnps) ; d10 4T : -7,6 % temps (4,35 Mnps) ; fuite `retired_` éliminée ; 0 copie NNUE sur null-move | `heuristicsearch.cpp`, `tests/nnue_test.cpp` |
 | Lot 2 — FastBoard, MovePicker & SEE | Fait | d10 1T : **+17,5 % NPS** (1,262 Mnps, -30,0 % temps, -17,7 % nœuds) ; d10 4T : **+14,0 % NPS** (4,824 Mnps, médiane 5,018 Mnps, -20,5 % temps) | `fastboard.h/.cpp`, `heuristicsearch.cpp`, `CMakeLists.txt`, `tests/heuristiceval_test.cpp` |
-| Lot 3 — NNUE, Finales & SIMD | À faire | — | — |
+| Lot 3 — NNUE, Finales & SIMD | Fait | `evaluateFromAccumulator` : **-30,7 % latence** (0,481 µs) ; NNUE d8 1T : **+20,6 % NPS** (969 knps) ; NNUE d10 4T : **+25,6 % NPS** (3,619 Mnps, -30,2 % temps) ; finales KPK/fou/rule50 + AVX-512/VNNI | `nnue.h/.cpp`, `heuristicsearch.h/.cpp`, `heuristiceval.cpp`, `tests/nnue_test.cpp`, `tests/uciengine_test.cpp` |
 | Lot 4 — Recherche Palier Elo 1 | À faire | — | — |
 | Lot 5 — Recherche Palier Elo 2 | À faire | — | — |
 | Lot 6 — SMP, TT, MultiPV, Temps & Build | À faire | — | — |

@@ -643,12 +643,19 @@ void ensureAccumulatorReady(const FastBoard &pos, SearchState &state, int ply) {
             }
             if (stack.acc[prev].valid[persp]) {
                 const int kingSq = pos.kingSq[persp];
-                for (int i = chainLen - 1; i >= 0; --i) {
-                    const int dstSlot = chain[i];
-                    const int srcSlot = stack.parentSlot[dstSlot];
+                if (chainLen == 1) {
+                    const int dstSlot = chain[0];
                     state.nnue->updatePerspective(
-                        kingSq, persp, stack.acc[srcSlot],
+                        kingSq, persp, stack.acc[prev],
                         stack.dirty[dstSlot], stack.acc[dstSlot]);
+                } else {
+                    const Nnue::DirtyUpdate *updates[MaxSearchPly + 4];
+                    for (int i = 0; i < chainLen; ++i) {
+                        updates[i] = &stack.dirty[chain[chainLen - 1 - i]];
+                    }
+                    state.nnue->updatePerspectiveMerged(
+                        kingSq, persp, stack.acc[prev], updates, chainLen,
+                        stack.acc[target]);
                 }
                 break;
             }
@@ -665,14 +672,20 @@ int leafScore(const FastBoard &pos, bool inCheck, SearchState &state, int ply) {
     const FastColor side = static_cast<FastColor>(pos.sideToMove);
     int white = 0;
     if (state.nnue != nullptr && state.mem != nullptr && ply <= MaxSearchPly) {
-        ensureAccumulatorReady(pos, state, ply);
-        const int accSlot = state.mem->nnueStack.slot[ply];
-        if (state.mem->nnueStack.acc[accSlot].valid[0] &&
-            state.mem->nnueStack.acc[accSlot].valid[1]) {
-            white = state.nnue->evaluateFromAccumulator(
-                pos, state.mem->nnueStack.acc[accSlot]);
-        } else {
-            white = evaluateBoard(pos, inCheck, nullptr);
+        if (!tryEvaluateExactEndgame(pos, white)) {
+            ensureAccumulatorReady(pos, state, ply);
+            const int accSlot = state.mem->nnueStack.slot[ply];
+            if (state.mem->nnueStack.acc[accSlot].valid[0] &&
+                state.mem->nnueStack.acc[accSlot].valid[1]) {
+                white = state.nnue->evaluateFromAccumulator(
+                    pos, state.mem->nnueStack.acc[accSlot]);
+                if (pos.halfmoveClock > 0) {
+                    const int hm = std::min(pos.halfmoveClock, 100);
+                    white = (white * (200 - hm)) / 200;
+                }
+            } else {
+                white = evaluateBoard(pos, inCheck, nullptr);
+            }
         }
     } else {
         white = evaluateBoard(pos, inCheck, nullptr);

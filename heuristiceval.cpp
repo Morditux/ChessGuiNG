@@ -1420,20 +1420,39 @@ void clearPawnCache() {
     PawnCache::instance().clear();
 }
 
-int evaluateBoard(const FastBoard &pos, bool inCheck,
-                  HeuristicEval::EvalBreakdown *breakdown) {
-    if (isInsufficientMaterial(pos) || isWrongColouredRookPawnEnding(pos)) {
-        return 0;
+bool tryEvaluateExactEndgame(const FastBoard &pos, int &whiteOut) {
+    const Bitboard majorsAndPawns =
+        pos.byType[Pawn] | pos.byType[Rook] | pos.byType[Queen];
+    if (majorsAndPawns == 0 && isInsufficientMaterial(pos)) {
+        whiteOut = 0;
+        return true;
     }
 
-    if (std::popcount(pos.occupancy()) == 3 &&
-        std::popcount(pos.byType[Pawn]) == 1 &&
-        pos.kingSq[White] < 64 && pos.kingSq[Black] < 64) {
-        const int value = kpkScore(pos);
-        if (breakdown != nullptr) {
-            breakdown->total = value;
+    const Bitboard knightsAndMajors =
+        pos.byType[Knight] | pos.byType[Rook] | pos.byType[Queen];
+    if (knightsAndMajors == 0) {
+        if (pos.byType[Bishop] != 0 && isWrongColouredRookPawnEnding(pos)) {
+            whiteOut = 0;
+            return true;
         }
-        return value;
+        if (std::popcount(pos.occupancy()) == 3 &&
+            std::popcount(pos.byType[Pawn]) == 1 &&
+            pos.kingSq[White] < 64 && pos.kingSq[Black] < 64) {
+            whiteOut = kpkScore(pos);
+            return true;
+        }
+    }
+    return false;
+}
+
+int evaluateBoard(const FastBoard &pos, bool inCheck,
+                  HeuristicEval::EvalBreakdown *breakdown) {
+    int exactEndgame = 0;
+    if (tryEvaluateExactEndgame(pos, exactEndgame)) {
+        if (breakdown != nullptr) {
+            breakdown->total = exactEndgame;
+        }
+        return exactEndgame;
     }
 
     AttackState att;

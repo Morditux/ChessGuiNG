@@ -30,6 +30,12 @@ constexpr int MaxMoves = 256;
     return color == White ? 1 : -1;
 }
 
+// Fast endgame draw & KPK probe shared between classical and NNUE leaf scoring.
+// Returns true and writes White's score into `whiteOut` for unforceable
+// insufficient material, wrong-coloured bishop+rook-pawn endings, and 3-piece
+// KPK positions.
+[[nodiscard]] bool tryEvaluateExactEndgame(const FastBoard &pos, int &whiteOut);
+
 // The static score of a position (`pos` holds its incremental Zobrist and pawn
 // keys), in centipawns from White's point of view, and the same value in
 // `breakdown` with its per-term contributions when the caller wants them.
