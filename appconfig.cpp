@@ -94,6 +94,14 @@ bool AppConfig::load() {
 
     settings.beginGroup(QStringLiteral("Engine"));
     uciEnginePath_ = settings.value(QStringLiteral("uciEnginePath"), uciEnginePath_).toString();
+    useBuiltinEngine_ = settings.value(QStringLiteral("useBuiltinEngine"), useBuiltinEngine_).toBool();
+    settings.endGroup();
+
+    settings.beginGroup(QStringLiteral("BuiltinEngine"));
+    builtinThreads_ = qBound(0, settings.value(QStringLiteral("threads"), builtinThreads_).toInt(), 16);
+    builtinHashMb_ = qBound(4, settings.value(QStringLiteral("hashMb"), builtinHashMb_).toInt(), 256);
+    builtinUseNnue_ = settings.value(QStringLiteral("useNnue"), builtinUseNnue_).toBool();
+    builtinNnuePath_ = settings.value(QStringLiteral("nnuePath"), builtinNnuePath_).toString().trimmed();
     settings.endGroup();
 
     uciEngineOptions_.clear();
@@ -251,6 +259,14 @@ bool AppConfig::save() const {
 
     settings.beginGroup(QStringLiteral("Engine"));
     settings.setValue(QStringLiteral("uciEnginePath"), uciEnginePath_);
+    settings.setValue(QStringLiteral("useBuiltinEngine"), useBuiltinEngine_);
+    settings.endGroup();
+
+    settings.beginGroup(QStringLiteral("BuiltinEngine"));
+    settings.setValue(QStringLiteral("threads"), builtinThreads_);
+    settings.setValue(QStringLiteral("hashMb"), builtinHashMb_);
+    settings.setValue(QStringLiteral("useNnue"), builtinUseNnue_);
+    settings.setValue(QStringLiteral("nnuePath"), builtinNnuePath_);
     settings.endGroup();
 
     settings.beginGroup(QStringLiteral("EngineOptions"));
@@ -349,6 +365,46 @@ QString AppConfig::uciEnginePath() const {
 
 void AppConfig::setUciEnginePath(const QString &path) {
     uciEnginePath_ = path;
+}
+
+bool AppConfig::useBuiltinEngine() const {
+    return useBuiltinEngine_;
+}
+
+void AppConfig::setUseBuiltinEngine(bool enabled) {
+    useBuiltinEngine_ = enabled;
+}
+
+int AppConfig::builtinThreads() const {
+    return builtinThreads_;
+}
+
+void AppConfig::setBuiltinThreads(int threads) {
+    builtinThreads_ = qBound(0, threads, 16);
+}
+
+int AppConfig::builtinHashMb() const {
+    return builtinHashMb_;
+}
+
+void AppConfig::setBuiltinHashMb(int megabytes) {
+    builtinHashMb_ = qBound(4, megabytes, 256);
+}
+
+bool AppConfig::builtinUseNnue() const {
+    return builtinUseNnue_;
+}
+
+void AppConfig::setBuiltinUseNnue(bool enabled) {
+    builtinUseNnue_ = enabled;
+}
+
+QString AppConfig::builtinNnuePath() const {
+    return builtinNnuePath_;
+}
+
+void AppConfig::setBuiltinNnuePath(const QString &path) {
+    builtinNnuePath_ = path.trimmed();
 }
 
 QMap<QString, QString> AppConfig::uciEngineOptions() const {
@@ -686,6 +742,11 @@ void AppConfig::setBuiltinDifficulty(const QString &difficulty) {
 
 void AppConfig::resetToDefaults() {
     uciEnginePath_.clear();
+    useBuiltinEngine_ = false;
+    builtinThreads_ = 0;
+    builtinHashMb_ = 32;
+    builtinUseNnue_ = true;
+    builtinNnuePath_.clear();
     uciEngineOptions_.clear();
     remoteEngineHost_.clear();
     remoteEnginePort_ = 9000;

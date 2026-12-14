@@ -178,6 +178,25 @@ public:
         bucketMask_ = static_cast<quint64>(desiredBuckets - 1);
     }
 
+    void snapshotForSearch(int depth, TtBucket *&outBuckets, quint64 &outMask,
+                           uint8_t &outGeneration) {
+        const std::size_t desiredBuckets = desiredBucketCount(depth);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (buckets_ == nullptr || bucketCount_ < desiredBuckets) {
+            auto newBuckets = std::make_unique<TtBucket[]>(desiredBuckets);
+            if (buckets_ != nullptr) {
+                retired_.push_back(std::move(buckets_));
+            }
+            buckets_ = std::move(newBuckets);
+            bucketCount_ = desiredBuckets;
+            bucketMask_ = static_cast<quint64>(desiredBuckets - 1);
+        }
+        generation_.fetch_add(1, std::memory_order_relaxed);
+        outBuckets = buckets_.get();
+        outMask = bucketMask_;
+        outGeneration = generation_.load(std::memory_order_relaxed);
+    }
+
     void clear() {
         std::lock_guard<std::mutex> lock(mutex_);
         if (buckets_ != nullptr && bucketCount_ > 0) {
@@ -304,6 +323,7 @@ struct SearchState {
     int nodes = 0;
     int uncreditedNodes = 0;
     int rootDepth = 0;
+    int seldepth = 0;
     bool stopped = false;
     bool nullMove = false;
     int nmpMinPly = 0;
@@ -318,6 +338,7 @@ struct SearchState {
         std::memset(prevToSq, -1, sizeof(prevToSq));
         nodes = 0;
         uncreditedNodes = 0;
+        seldepth = 0;
         stopped = false;
         nullMove = false;
         nmpMinPly = 0;
@@ -978,6 +999,9 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
     if (limitsReached(state)) {
         return 0;
     }
+    if (ply > state.seldepth) {
+        state.seldepth = ply;
+    }
 
     const FastColor side = static_cast<FastColor>(pos.sideToMove);
     const CheckState cs =
@@ -1106,6 +1130,9 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
 
     if (limitsReached(state)) {
         return 0;
+    }
+    if (ply > state.seldepth) {
+        state.seldepth = ply;
     }
 
     const FastColor side = static_cast<FastColor>(pos.sideToMove);
@@ -1506,16 +1533,21 @@ public:
         return static_cast<int>(threads_.size());
     }
 
-    void run(int jobCount, const std::function<void(int)> &job) {
-        std::lock_guard<std::mutex> serialise(runMutex_);
+    bool tryRun(int jobCount, const std::function<void(int)> &job,
+                int waitMs = 50) {
+        std::unique_lock<std::timed_mutex> serialise(
+            runMutex_, std::chrono::milliseconds(waitMs));
+        if (!serialise.owns_lock()) {
+            return false;
+        }
         if (jobCount <= 0) {
-            return;
+            return true;
         }
         if (size() <= 1) {
             for (int index = 0; index < jobCount; ++index) {
                 job(index);
             }
-            return;
+            return true;
         }
 
         {
@@ -1530,6 +1562,7 @@ public:
 
         std::unique_lock<std::mutex> lock(mutex_);
         done_.wait(lock, [this] { return remaining_ == 0; });
+        return true;
     }
 
 private:
@@ -1595,7 +1628,7 @@ private:
     }
 
     std::vector<std::thread> threads_;
-    std::mutex runMutex_;
+    std::timed_mutex runMutex_;
     std::mutex mutex_;
     std::condition_variable wakeWorkers_;
     std::condition_variable done_;
@@ -1965,7 +1998,8 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
 
     const std::vector<quint64> preRootKeys = collectPreRootRepetitionKeys(rules);
     const std::shared_ptr<const Nnue::Network> activeNnue =
-        Nnue::activeNetwork();
+        limits.useNnue ? Nnue::activeNetwork()
+                       : std::shared_ptr<const Nnue::Network>{};
     const uint64_t clearEpoch =
         g_cacheClearEpoch.load(std::memory_order_relaxed);
 
@@ -1973,12 +2007,8 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
     quint64 tableMask = 0;
     uint8_t ttGen = 0;
     if (depth >= 2) {
-        TranspositionTable &shared = TranspositionTable::instance();
-        shared.ensureForDepth(depth);
-        shared.newSearch();
-        table = shared.buckets();
-        tableMask = shared.bucketMask();
-        ttGen = shared.generation();
+        TranspositionTable::instance().snapshotForSearch(
+            depth, table, tableMask, ttGen);
     }
 
     std::atomic<bool> limitReached{false};
@@ -2014,14 +2044,18 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
         return result;
     }
 
+    const int effectiveMultiPv = std::clamp(limits.multiPv, 1, std::min(8, moveCount));
+    const int threadBudget =
+        limits.maxThreads > 0 ? std::min(limits.maxThreads, 16)
+                              : rootWorkerLimit();
     const int workers =
         (limits.singleThreaded || depth < 4)
             ? 1
-            : std::min(rootWorkerLimit(), std::min(moveCount, 16));
+            : std::min(threadBudget, std::min(moveCount, 16));
 
     // Launch Lazy SMP helper threads if running multi-threaded.
     std::atomic<bool> smpStop{false};
-    std::atomic<int> helperNodes{0};
+    std::atomic<qint64> helperNodes{0};
     SearchControl smpControl;
     SearchControl *helperControl = control;
     if (workers > 1) {
@@ -2037,14 +2071,48 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
         helperControl = &smpControl;
     }
 
-    // The main search mutates the board it searches on, so every root board
-    // user works on an immutable snapshot: helpers copy it, and the main worker
-    // searches its own copy. Otherwise a helper could copy the root board while
-    // the main worker is mid-move, applying moves to an inconsistent position.
+    // The main search mutates the board and move ordering it searches on, so
+    // every worker starts from immutable snapshots of both.
     const FastBoard rootSnapshot = rootBoard;
+    FastMove rootMovesSnapshot[MaxMoves];
+    std::memcpy(rootMovesSnapshot, legalMoves,
+                sizeof(FastMove) * static_cast<std::size_t>(moveCount));
+
+    auto reportIteration = [&](int iter, int seldepth, int pvIndex, int stmScore,
+                               const std::vector<Rules::Move> &pv,
+                               qint64 totalNodes) {
+        if (!limits.onIteration) {
+            return;
+        }
+        IterationInfo info;
+        info.depth = iter;
+        info.seldepth = std::max(iter, seldepth);
+        info.multiPv = pvIndex;
+        if (stmScore >= MateThreshold) {
+            const int pliesToMate = MateScore - stmScore;
+            info.mateIn = (pliesToMate + 1) / 2;
+            info.centipawns = MateScore;
+        } else if (stmScore <= -MateThreshold) {
+            const int pliesToMate = MateScore + stmScore;
+            info.mateIn = -((pliesToMate + 1) / 2);
+            info.centipawns = -MateScore;
+        } else {
+            info.centipawns = std::clamp(stmScore, -MaxEvalScore, MaxEvalScore);
+        }
+        info.nodes = totalNodes;
+        info.elapsedMilliseconds = static_cast<qint64>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - searchStart)
+                .count());
+        info.principalVariation = pv;
+        limits.onIteration(info);
+    };
 
     auto runMainSearch = [&](bool withHelpers) -> std::pair<int, FastMove> {
         FastBoard mainBoard = rootSnapshot;
+        FastMove mainMoves[MaxMoves];
+        std::memcpy(mainMoves, rootMovesSnapshot,
+                    sizeof(FastMove) * static_cast<std::size_t>(moveCount));
         SearchState mainState;
         initSearchState(mainState, mainBoard, preRootKeys, depth, table,
                         tableMask, ttGen,
@@ -2060,108 +2128,219 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
         constexpr int InitialAspirationDelta = 40;
 
         for (int iteration = 1; iteration <= depth; ++iteration) {
-            int alpha = -SearchInfinity;
-            int beta = SearchInfinity;
-            int delta = InitialAspirationDelta;
-            if (iteration >= 4 && std::abs(best) < MateThreshold) {
-                alpha = std::max(-SearchInfinity, best - delta);
-                beta = std::min(SearchInfinity, best + delta);
-            }
+            if (effectiveMultiPv <= 1) {
+                int alpha = -SearchInfinity;
+                int beta = SearchInfinity;
+                int delta = InitialAspirationDelta;
+                if (iteration >= 4 && std::abs(best) < MateThreshold) {
+                    alpha = std::max(-SearchInfinity, best - delta);
+                    beta = std::min(SearchInfinity, best + delta);
+                }
 
-            RootIterationResult rootRes;
-            while (true) {
-                if (bestMove != NoFastMove) {
-                    for (int i = 0; i < moveCount; ++i) {
-                        if (legalMoves[i] == bestMove) {
-                            std::swap(legalMoves[0], legalMoves[i]);
-                            break;
+                RootIterationResult rootRes;
+                while (true) {
+                    if (bestMove != NoFastMove) {
+                        for (int i = 0; i < moveCount; ++i) {
+                            if (mainMoves[i] == bestMove) {
+                                std::swap(mainMoves[0], mainMoves[i]);
+                                break;
+                            }
                         }
                     }
-                }
-                rootRes = searchRootIteration(mainBoard, legalMoves, moveCount,
-                                              iteration, quiescenceDepth, alpha,
-                                              beta, mainState);
-                if (rootRes.aborted) {
-                    result.aborted = true;
+                    rootRes = searchRootIteration(mainBoard, mainMoves, moveCount,
+                                                  iteration, quiescenceDepth, alpha,
+                                                  beta, mainState);
+                    if (rootRes.aborted) {
+                        result.aborted = true;
+                        break;
+                    }
+                    if (rootRes.score <= alpha && alpha > -SearchInfinity) {
+                        beta = (alpha + beta) / 2;
+                        alpha = std::max(rootRes.score - delta, -SearchInfinity);
+                        delta += delta / 2 + 1;
+                        if (delta >= 500) {
+                            alpha = -SearchInfinity;
+                            beta = SearchInfinity;
+                        }
+                        continue;
+                    }
+                    if (rootRes.score >= beta && beta < SearchInfinity) {
+                        beta = std::min(rootRes.score + delta, SearchInfinity);
+                        delta += delta / 2 + 1;
+                        if (delta >= 500) {
+                            alpha = -SearchInfinity;
+                            beta = SearchInfinity;
+                        }
+                        continue;
+                    }
                     break;
                 }
-                if (rootRes.score <= alpha && alpha > -SearchInfinity) {
-                    beta = (alpha + beta) / 2;
-                    alpha = std::max(rootRes.score - delta, -SearchInfinity);
-                    delta += delta / 2 + 1;
-                    if (delta >= 500) {
-                        alpha = -SearchInfinity;
-                        beta = SearchInfinity;
-                    }
-                    continue;
+
+                if (result.aborted) {
+                    break;
                 }
-                if (rootRes.score >= beta && beta < SearchInfinity) {
-                    beta = std::min(rootRes.score + delta, SearchInfinity);
-                    delta += delta / 2 + 1;
-                    if (delta >= 500) {
-                        alpha = -SearchInfinity;
-                        beta = SearchInfinity;
-                    }
-                    continue;
+
+                const int scoreDrop =
+                    completedAny ? (prevBestScore - rootRes.score) : 0;
+                best = rootRes.score;
+                bestMove = rootRes.move;
+                completedAny = true;
+                result.depth = iteration;
+
+                if (table != nullptr) {
+                    storeTable(mainState, rootSnapshot.hash, iteration,
+                               valueToTable(best, 0), TtNoEval, TtExact, true,
+                               bestMove);
                 }
-                break;
-            }
 
-            if (result.aborted) {
-                break;
-            }
+                if (limits.onIteration) {
+                    const std::vector<Rules::Move> pv =
+                        extractPrincipalVariation(rootSnapshot, bestMove, table,
+                                                  tableMask);
+                    const qint64 totalNodes =
+                        static_cast<qint64>(mainState.nodes) +
+                        helperNodes.load(std::memory_order_relaxed);
+                    reportIteration(iteration, mainState.seldepth, 1, best, pv,
+                                    totalNodes);
+                }
 
-            const int scoreDrop =
-                completedAny ? (prevBestScore - rootRes.score) : 0;
-            best = rootRes.score;
-            bestMove = rootRes.move;
-            completedAny = true;
-            result.depth = iteration;
+                if (bestMove == prevBestMove) {
+                    ++stableCount;
+                } else {
+                    stableCount = 0;
+                }
 
-            if (table != nullptr) {
-                storeTable(mainState, rootBoard.hash, iteration,
-                           valueToTable(best, 0), TtNoEval, TtExact, true,
-                           bestMove);
-            }
+                if (limits.softMilliseconds > 0) {
+                    if (moveCount == 1) {
+                        break;
+                    }
+                    const double elapsedMs =
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - searchStart)
+                            .count();
+                    double factor = 1.0;
+                    if (iteration >= 5 && stableCount >= 4 &&
+                        std::abs(scoreDrop) < 15) {
+                        factor = 0.65;
+                    } else if (iteration >= 4 && bestMove != prevBestMove) {
+                        factor = 1.35;
+                    }
+                    if (scoreDrop >= 70) {
+                        factor = std::max(factor, 1.60);
+                    } else if (scoreDrop >= 30) {
+                        factor = std::max(factor, 1.30);
+                    }
+                    const double softBound =
+                        limits.maxMilliseconds > 0
+                            ? std::min<double>(limits.maxMilliseconds,
+                                               limits.softMilliseconds * factor)
+                            : (limits.softMilliseconds * factor);
+                    if (elapsedMs >= softBound) {
+                        break;
+                    }
+                }
 
-            if (bestMove == prevBestMove) {
-                ++stableCount;
+                prevBestScore = best;
+                prevBestMove = bestMove;
             } else {
-                stableCount = 0;
-            }
+                struct PvCandidate {
+                    FastMove move = NoFastMove;
+                    int score = -SearchInfinity;
+                    std::vector<Rules::Move> pv;
+                };
+                std::array<PvCandidate, 8> candidates{};
+                bool iterAborted = false;
 
-            if (limits.softMilliseconds > 0) {
-                if (moveCount == 1) {
+                for (int pvIdx = 0; pvIdx < effectiveMultiPv; ++pvIdx) {
+                    const RootIterationResult pvRes = searchRootIteration(
+                        mainBoard, mainMoves + pvIdx, moveCount - pvIdx,
+                        iteration, quiescenceDepth, -SearchInfinity,
+                        SearchInfinity, mainState);
+                    if (pvRes.aborted) {
+                        result.aborted = true;
+                        iterAborted = true;
+                        break;
+                    }
+                    if (pvRes.move != NoFastMove) {
+                        for (int i = pvIdx; i < moveCount; ++i) {
+                            if (mainMoves[i] == pvRes.move) {
+                                std::swap(mainMoves[pvIdx], mainMoves[i]);
+                                break;
+                            }
+                        }
+                    }
+                    candidates[static_cast<std::size_t>(pvIdx)] = {
+                        pvRes.move,
+                        pvRes.score,
+                        extractPrincipalVariation(rootSnapshot, pvRes.move,
+                                                  table, tableMask)};
+                }
+
+                if (iterAborted) {
                     break;
                 }
-                const double elapsedMs =
-                    std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - searchStart)
-                        .count();
-                double factor = 1.0;
-                if (iteration >= 5 && stableCount >= 4 &&
-                    std::abs(scoreDrop) < 15) {
-                    factor = 0.65;
-                } else if (iteration >= 4 && bestMove != prevBestMove) {
-                    factor = 1.35;
-                }
-                if (scoreDrop >= 70) {
-                    factor = std::max(factor, 1.60);
-                } else if (scoreDrop >= 30) {
-                    factor = std::max(factor, 1.30);
-                }
-                const double softBound =
-                    limits.maxMilliseconds > 0
-                        ? std::min<double>(limits.maxMilliseconds,
-                                           limits.softMilliseconds * factor)
-                        : (limits.softMilliseconds * factor);
-                if (elapsedMs >= softBound) {
-                    break;
-                }
-            }
 
-            prevBestScore = best;
-            prevBestMove = bestMove;
+                std::stable_sort(
+                    candidates.begin(), candidates.begin() + effectiveMultiPv,
+                    [](const PvCandidate &a, const PvCandidate &b) {
+                        return a.score > b.score;
+                    });
+                for (int pvIdx = 0; pvIdx < effectiveMultiPv; ++pvIdx) {
+                    mainMoves[pvIdx] =
+                        candidates[static_cast<std::size_t>(pvIdx)].move;
+                }
+
+                const int scoreDrop =
+                    completedAny ? (prevBestScore - candidates[0].score) : 0;
+                best = candidates[0].score;
+                bestMove = candidates[0].move;
+                completedAny = true;
+                result.depth = iteration;
+
+                if (table != nullptr && bestMove != NoFastMove) {
+                    storeTable(mainState, rootSnapshot.hash, iteration,
+                               valueToTable(best, 0), TtNoEval, TtExact, true,
+                               bestMove);
+                }
+
+                if (limits.onIteration) {
+                    const qint64 totalNodes =
+                        static_cast<qint64>(mainState.nodes) +
+                        helperNodes.load(std::memory_order_relaxed);
+                    for (int pvIdx = 0; pvIdx < effectiveMultiPv; ++pvIdx) {
+                        const auto &cand =
+                            candidates[static_cast<std::size_t>(pvIdx)];
+                        reportIteration(iteration, mainState.seldepth,
+                                        pvIdx + 1, cand.score, cand.pv,
+                                        totalNodes);
+                    }
+                }
+
+                if (bestMove == prevBestMove) {
+                    ++stableCount;
+                } else {
+                    stableCount = 0;
+                }
+
+                if (limits.softMilliseconds > 0) {
+                    const double elapsedMs =
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - searchStart)
+                            .count();
+                    const double softBound =
+                        limits.maxMilliseconds > 0
+                            ? std::min<double>(limits.maxMilliseconds,
+                                               limits.softMilliseconds)
+                            : static_cast<double>(limits.softMilliseconds);
+                    if (elapsedMs >= softBound) {
+                        break;
+                    }
+                }
+
+                prevBestScore = best;
+                prevBestMove = bestMove;
+                (void)scoreDrop;
+            }
         }
 
         result.nodes += mainState.nodes;
@@ -2174,12 +2353,9 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
     int finalBest = 0;
     FastMove finalMove = NoFastMove;
 
-    if (workers <= 1) {
-        const auto [b, m] = runMainSearch(false);
-        finalBest = b;
-        finalMove = m;
-    } else {
-        SearchPool::instance().run(workers, [&](int workerId) {
+    bool ranInPool = false;
+    if (workers > 1) {
+        ranInPool = SearchPool::instance().tryRun(workers, [&](int workerId) {
             if (workerId == 0) {
                 const auto [b, m] = runMainSearch(true);
                 finalBest = b;
@@ -2189,7 +2365,7 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
 
             FastBoard helperBoard = rootSnapshot;
             FastMove helperMoves[MaxMoves];
-            std::memcpy(helperMoves, legalMoves,
+            std::memcpy(helperMoves, rootMovesSnapshot,
                         sizeof(FastMove) * static_cast<std::size_t>(moveCount));
             if (moveCount > 1) {
                 std::rotate(helperMoves,
@@ -2203,6 +2379,7 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                             clearEpoch);
 
             int hBest = 0;
+            int prevReportedNodes = 0;
             const int startIter = 1 + (workerId & 1);
             for (int iter = startIter; iter <= depth; ++iter) {
                 if (smpStop.load(std::memory_order_relaxed)) {
@@ -2238,10 +2415,26 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                         }
                     }
                 }
+                const int deltaNodes = hState.nodes - prevReportedNodes;
+                if (deltaNodes > 0) {
+                    helperNodes.fetch_add(deltaNodes, std::memory_order_relaxed);
+                    prevReportedNodes = hState.nodes;
+                }
             }
-            helperNodes.fetch_add(hState.nodes, std::memory_order_relaxed);
+            const int remainingNodes = hState.nodes - prevReportedNodes;
+            if (remainingNodes > 0) {
+                helperNodes.fetch_add(remainingNodes, std::memory_order_relaxed);
+            }
         });
-        result.nodes += helperNodes.load(std::memory_order_relaxed);
+    }
+    if (ranInPool) {
+        result.nodes += static_cast<int>(
+            std::min<qint64>(helperNodes.load(std::memory_order_relaxed),
+                             std::numeric_limits<int>::max() - result.nodes));
+    } else {
+        const auto [b, m] = runMainSearch(false);
+        finalBest = b;
+        finalMove = m;
     }
 
     if (result.depth == 0) {

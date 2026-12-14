@@ -17,6 +17,7 @@
 #include "pgnfile.h"
 #include "rules.h"
 
+class BuiltinEngine;
 class ChessBoard;
 class ChessGatewayClient;
 class AnalysisReportDialog;
@@ -69,6 +70,7 @@ public:
     [[nodiscard]] EngineOutputWidget *engineOutputWidget() const;
     [[nodiscard]] UciEngine *uciEngine() const;
     [[nodiscard]] ChessGatewayClient *gatewayClient() const;
+    [[nodiscard]] BuiltinEngine *builtinEngine() const;
     [[nodiscard]] GameController *gameController() const;
     [[nodiscard]] QSplitter *mainSplitter() const;
     [[nodiscard]] QSplitter *topSplitter() const;
@@ -98,6 +100,7 @@ public:
     [[nodiscard]] QAction *offerDrawAction() const;
     [[nodiscard]] QAction *analyzeGameAction() const;
     [[nodiscard]] QAction *analysisReportAction() const;
+    [[nodiscard]] QAction *configureBuiltinEngineAction() const;
     [[nodiscard]] QAction *firstMoveAction() const;
     [[nodiscard]] QAction *lastMoveAction() const;
     [[nodiscard]] QAction *copyFenAction() const;
@@ -107,6 +110,7 @@ public:
     [[nodiscard]] int selectedPgnGameIndex() const;
 
     bool loadEngine(const QString &enginePath);
+    bool loadBuiltinEngine();
     void loadConfiguration(const QString &configFilePath = QString());
     void saveConfiguration();
     bool loadImageFile(const QString &filePath = QString());
@@ -134,6 +138,7 @@ public slots:
     void loadUciEngine();
     void configureEngine();
     void configureRemoteEngine();
+    void configureBuiltinEngine();
     void configureUciOptions();
     void toggleAnalysis();
     void startEngineAnalysis();
@@ -204,6 +209,7 @@ private:
     void processImage(const QImage &image, const QString &displayName);
     void loadRemoteImage(const QUrl &url);
     void applyConfiguredEngineOptions();
+    void applyBuiltinEngineConfig();
     // Opens the evaluator settings dialog and applies what it returns.
     void configureEvaluationParams();
     // Shows or hides the background-curve progress bar and its cancel button.
@@ -299,6 +305,7 @@ private:
     QAction *showCentreLineAction_ = nullptr;
     QAction *uciOptionsAction_ = nullptr;
     QAction *configureRemoteEngineAction_ = nullptr;
+    QAction *configureBuiltinEngineAction_ = nullptr;
     QAction *playAgainstComputerAction_ = nullptr;
     QAction *showComputerMoveAction_ = nullptr;
     QAction *showRecommendedMoveAction_ = nullptr;

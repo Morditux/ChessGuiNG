@@ -2519,6 +2519,22 @@ Imprécisions %3 — erreurs %4 — gaffes %5</translation>
         <translation>Sélectionner un moteur distant sur un serveur chessgateway</translation>
     </message>
     <message>
+        <source>Built-in Engine...</source>
+        <translation>Moteur interne…</translation>
+    </message>
+    <message>
+        <source>Select and configure the built-in chess engine</source>
+        <translation>Sélectionner et configurer le moteur d&apos;échecs interne</translation>
+    </message>
+    <message>
+        <source>Built-in engine</source>
+        <translation>Moteur interne</translation>
+    </message>
+    <message>
+        <source>Could not load the selected NNUE network file.</source>
+        <translation>Impossible de charger le fichier réseau NNUE sélectionné.</translation>
+    </message>
+    <message>
         <location filename="../mainwindow.cpp" line="2612"/>
         <source>Configure</source>
         <translation>Configurer</translation>
@@ -3157,6 +3173,116 @@ Imprécisions %3 — erreurs %4 — gaffes %5</translation>
         <location filename="../visionworker.cpp" line="71"/>
         <source>Chessboard recognition failed.</source>
         <translation>La reconnaissance de l&apos;échiquier a échoué.</translation>
+    </message>
+</context>
+<context>
+    <name>BuiltinEngine</name>
+    <message>
+        <source>Could not load NNUE network: %1</source>
+        <translation>Impossible de charger le réseau NNUE : %1</translation>
+    </message>
+</context>
+<context>
+    <name>BuiltinEngineDialog</name>
+    <message>
+        <source>Built-in Engine</source>
+        <translation>Moteur interne</translation>
+    </message>
+    <message>
+        <source>Select and configure ChessGui&apos;s built-in engine for live analysis, MultiPV variations, and whole-game analysis.</source>
+        <translation>Sélectionnez et configurez le moteur interne de ChessGui pour l&apos;analyse en direct, les variantes MultiPV et l&apos;analyse complète de la partie.</translation>
+    </message>
+    <message>
+        <source>Search</source>
+        <translation>Recherche</translation>
+    </message>
+    <message>
+        <source>Automatic</source>
+        <translation>Automatique</translation>
+    </message>
+    <message>
+        <source>Built-in engine threads</source>
+        <translation>Threads du moteur interne</translation>
+    </message>
+    <message>
+        <source>Number of worker threads used during analysis. Automatic follows the available hardware threads; one makes searches deterministic.</source>
+        <translation>Nombre de threads utilisés pendant l&apos;analyse. Automatique suit les cœurs matériels disponibles ; 1 rend la recherche déterministe.</translation>
+    </message>
+    <message>
+        <source>Threads:</source>
+        <translation>Threads :</translation>
+    </message>
+    <message>
+        <source> MB</source>
+        <translation> Mo</translation>
+    </message>
+    <message>
+        <source>Hash table size</source>
+        <translation>Taille de la table de transposition</translation>
+    </message>
+    <message>
+        <source>Memory allocated to the transposition table, in megabytes.</source>
+        <translation>Mémoire allouée à la table de transposition, en mégaoctets.</translation>
+    </message>
+    <message>
+        <source>Hash table:</source>
+        <translation>Table de hachage :</translation>
+    </message>
+    <message>
+        <source>Evaluation</source>
+        <translation>Évaluation</translation>
+    </message>
+    <message>
+        <source>Use NNUE neural network evaluation</source>
+        <translation>Utiliser l&apos;évaluation par réseau neuronal NNUE</translation>
+    </message>
+    <message>
+        <source>When disabled, the built-in engine falls back to the classical heuristic evaluator configured in Settings &gt; Evaluation params.</source>
+        <translation>Une fois désactivée, le moteur interne utilise l&apos;évaluateur heuristique classique configuré dans Paramètres &gt; Paramètres d&apos;évaluation.</translation>
+    </message>
+    <message>
+        <source>NNUE network:</source>
+        <translation>Réseau NNUE :</translation>
+    </message>
+    <message>
+        <source>Default bundled network</source>
+        <translation>Réseau inclus par défaut</translation>
+    </message>
+    <message>
+        <source>NNUE network file</source>
+        <translation>Fichier réseau NNUE</translation>
+    </message>
+    <message>
+        <source>Browse…</source>
+        <translation>Parcourir…</translation>
+    </message>
+    <message>
+        <source>Select NNUE Network File</source>
+        <translation>Sélectionner un fichier réseau NNUE</translation>
+    </message>
+    <message>
+        <source>NNUE Networks (*.nnue);;All Files (*)</source>
+        <translation>Réseaux NNUE (*.nnue);;Tous les fichiers (*)</translation>
+    </message>
+    <message>
+        <source>Classical heuristic evaluator active (NNUE disabled).</source>
+        <translation>Évaluateur heuristique classique actif (NNUE désactivé).</translation>
+    </message>
+    <message>
+        <source>Custom network: %1 (%2)</source>
+        <translation>Réseau personnalisé : %1 (%2)</translation>
+    </message>
+    <message>
+        <source>Active network: %1 (%2)</source>
+        <translation>Réseau actif : %1 (%2)</translation>
+    </message>
+    <message>
+        <source>Default network available: %1 (%2)</source>
+        <translation>Réseau par défaut disponible : %1 (%2)</translation>
+    </message>
+    <message>
+        <source>No NNUE network found; falling back to classical evaluation.</source>
+        <translation>Aucun réseau NNUE trouvé ; bascule sur l&apos;évaluation classique.</translation>
     </message>
 </context>
 </TS>

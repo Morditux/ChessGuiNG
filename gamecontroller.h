@@ -26,6 +26,7 @@
 #include "uciengine.h"
 #include "uciparser.h"
 
+class BuiltinEngine;
 class BuiltinEngineWorker;
 class ChessGatewayClient;
 class CurveWorker;
@@ -43,14 +44,17 @@ public:
 
     // Engine
     bool startEngine(const QString &executablePath);
+    bool startBuiltinEngine();
     void stopEngine();
     [[nodiscard]] UciEngine *engine() const;
     [[nodiscard]] ChessGatewayClient *gatewayClient() const;
+    [[nodiscard]] BuiltinEngine *builtinEngine() const;
 
-    // The local and the remote engines are mutually exclusive: these helpers
-    // report the state of whichever backend is active.
+    // The local, remote and built-in engines are mutually exclusive: these
+    // helpers report the state of whichever backend is active.
     [[nodiscard]] bool isEngineConnected() const;
     [[nodiscard]] bool isEngineAnalyzing() const;
+    [[nodiscard]] bool isUsingBuiltinEngine() const;
     [[nodiscard]] UciEngine::State engineState() const;
     [[nodiscard]] QString engineName() const;
 
@@ -389,6 +393,7 @@ private:
 
     UciEngine *engine_ = nullptr;
     ChessGatewayClient *gateway_ = nullptr;
+    BuiltinEngine *builtinEngine_ = nullptr;
     EngineBackend *activeBackend_ = nullptr;
     Book book_;
     HeuristicEval heuristicEval_;

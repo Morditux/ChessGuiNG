@@ -6,6 +6,8 @@
 
 #include "evalparamsdialog.h"
 #include "analysisreportdialog.h"
+#include "builtinengine.h"
+#include "builtinenginedialog.h"
 #include "chessboard.h"
 #include "computergamedialog.h"
 #include "computergamesettings.h"
@@ -304,6 +306,10 @@ MainWindow::MainWindow(QWidget *parent, const QString &configFilePath)
             this, [this](ChessGatewayClient::State) {
                 refreshEngineStateUi();
             });
+    connect(builtinEngine(), &BuiltinEngine::stateChanged,
+            this, [this](BuiltinEngine::State) {
+                refreshEngineStateUi();
+            });
 
     connect(engineOutputWidget_, &EngineOutputWidget::startClicked, this, &MainWindow::startEngineAnalysis);
     connect(engineOutputWidget_, &EngineOutputWidget::pauseClicked, this, &MainWindow::pauseEngineAnalysis);
@@ -320,11 +326,17 @@ MainWindow::MainWindow(QWidget *parent, const QString &configFilePath)
     connect(uciEngine(), &UciEngine::engineLoaded, this, &MainWindow::onEngineLoaded);
     connect(gatewayClient(), &ChessGatewayClient::engineLoaded,
             this, &MainWindow::onEngineLoaded);
+    connect(builtinEngine(), &BuiltinEngine::engineLoaded,
+            this, &MainWindow::onEngineLoaded);
     connect(uciEngine(), &UciEngine::analysisUpdated, this, &MainWindow::onEngineAnalysisUpdated);
     connect(gatewayClient(), &ChessGatewayClient::analysisUpdated,
             this, &MainWindow::onEngineAnalysisUpdated);
+    connect(builtinEngine(), &BuiltinEngine::analysisUpdated,
+            this, &MainWindow::onEngineAnalysisUpdated);
     connect(uciEngine(), &UciEngine::rawLineReceived, engineOutputWidget_, &EngineOutputWidget::appendUciLog);
     connect(gatewayClient(), &ChessGatewayClient::rawLineReceived,
+            engineOutputWidget_, &EngineOutputWidget::appendUciLog);
+    connect(builtinEngine(), &BuiltinEngine::rawLineReceived,
             engineOutputWidget_, &EngineOutputWidget::appendUciLog);
     connect(uciEngine(), &UciEngine::rawLineSent, engineOutputWidget_, [this](const QString &line) {
         engineOutputWidget_->appendUciLog(tr(">> ") + line);
@@ -333,11 +345,19 @@ MainWindow::MainWindow(QWidget *parent, const QString &configFilePath)
             engineOutputWidget_, [this](const QString &line) {
                 engineOutputWidget_->appendUciLog(tr(">> ") + line);
             });
+    connect(builtinEngine(), &BuiltinEngine::rawLineSent,
+            engineOutputWidget_, [this](const QString &line) {
+                engineOutputWidget_->appendUciLog(tr(">> ") + line);
+            });
     connect(uciEngine(), &UciEngine::bestMoveReceived, engineOutputWidget_, &EngineOutputWidget::setBestMove);
     connect(gatewayClient(), &ChessGatewayClient::bestMoveReceived,
             engineOutputWidget_, &EngineOutputWidget::setBestMove);
+    connect(builtinEngine(), &BuiltinEngine::bestMoveReceived,
+            engineOutputWidget_, &EngineOutputWidget::setBestMove);
     connect(uciEngine(), &UciEngine::errorOccurred, this, &MainWindow::onEngineError);
     connect(gatewayClient(), &ChessGatewayClient::errorOccurred,
+            this, &MainWindow::onEngineError);
+    connect(builtinEngine(), &BuiltinEngine::errorOccurred,
             this, &MainWindow::onEngineError);
 }
 
@@ -385,6 +405,10 @@ UciEngine *MainWindow::uciEngine() const {
 
 ChessGatewayClient *MainWindow::gatewayClient() const {
     return gameController_->gatewayClient();
+}
+
+BuiltinEngine *MainWindow::builtinEngine() const {
+    return gameController_->builtinEngine();
 }
 
 GameController *MainWindow::gameController() const {
@@ -507,6 +531,10 @@ QAction *MainWindow::analysisReportAction() const {
     return analysisReportAction_;
 }
 
+QAction *MainWindow::configureBuiltinEngineAction() const {
+    return configureBuiltinEngineAction_;
+}
+
 QAction *MainWindow::firstMoveAction() const {
     return firstMoveAction_;
 }
@@ -553,9 +581,37 @@ bool MainWindow::loadEngine(const QString &enginePath) {
             engineOutputWidget_->setEngineName(uciEngine()->engineName());
             engineOutputWidget_->setEngineStatus(tr("Initializing"));
         }
-        // A local engine replaces any remote engine selection.
+        // A local engine replaces any remote or built-in engine selection.
         gameController_->clearRemoteEngine();
+        config_.setUseBuiltinEngine(false);
         config_.setUciEnginePath(enginePath);
+        config_.setRemoteEngine(QString(), 9000, QString());
+        config_.save();
+        return true;
+    }
+
+    return false;
+}
+
+bool MainWindow::loadBuiltinEngine() {
+    if (engineOutputWidget_) {
+        engineOutputWidget_->clear();
+    }
+
+    // The built-in engine replaces any local or remote engine session.
+    gameController_->stopEngine();
+    gameController_->clearRemoteEngine();
+    uciEnginePath_.clear();
+
+    applyBuiltinEngineConfig();
+
+    if (gameController_->startBuiltinEngine()) {
+        if (engineOutputWidget_) {
+            engineOutputWidget_->setEngineName(builtinEngine()->engineName());
+            engineOutputWidget_->setEngineStatus(tr("Initializing"));
+        }
+        config_.setUseBuiltinEngine(true);
+        config_.setUciEnginePath(QString());
         config_.setRemoteEngine(QString(), 9000, QString());
         config_.save();
         return true;
@@ -679,14 +735,20 @@ void MainWindow::loadConfiguration(const QString &configFilePath) {
         }
     }
 
-    gameController_->setRemoteEngine(config_.remoteEngineHost(),
-                                     config_.remoteEnginePort(),
-                                     config_.remoteEngineId(),
-                                     config_.remoteEngineName(),
-                                     config_.remoteEngineAccessKey());
+    applyBuiltinEngineConfig();
 
-    if (!config_.uciEnginePath().isEmpty() && QFile::exists(config_.uciEnginePath())) {
-        loadEngine(config_.uciEnginePath());
+    if (config_.useBuiltinEngine()) {
+        loadBuiltinEngine();
+    } else {
+        gameController_->setRemoteEngine(config_.remoteEngineHost(),
+                                         config_.remoteEnginePort(),
+                                         config_.remoteEngineId(),
+                                         config_.remoteEngineName(),
+                                         config_.remoteEngineAccessKey());
+
+        if (!config_.uciEnginePath().isEmpty() && QFile::exists(config_.uciEnginePath())) {
+            loadEngine(config_.uciEnginePath());
+        }
     }
 }
 
@@ -1654,7 +1716,8 @@ void MainWindow::setWhiteToMove(bool whiteToMove) {
 
 void MainWindow::playAgainstComputer() {
     const bool externalAvailable =
-        gameController_->isEngineConnected() ||
+        (!gameController_->isUsingBuiltinEngine() &&
+         gameController_->isEngineConnected()) ||
         gameController_->hasRemoteEngine();
     const ComputerGameSettings::BuiltinDifficulty savedDifficulty =
         ComputerGameSettings::builtinDifficultyFromKey(
@@ -1696,6 +1759,11 @@ void MainWindow::loadUciEngine() {
 }
 
 void MainWindow::configureEngine() {
+    if (gameController_->isUsingBuiltinEngine()) {
+        configureBuiltinEngine();
+        return;
+    }
+
     const QString currentPath = uciEnginePath_.isEmpty()
                                      ? config_.uciEnginePath()
                                      : uciEnginePath_;
@@ -1719,6 +1787,7 @@ void MainWindow::configureEngine() {
     if (newPath.isEmpty()) {
         stopEngine();
         uciEnginePath_.clear();
+        config_.setUseBuiltinEngine(false);
         if (!config_.save()) {
             QMessageBox::warning(this, tr("Engine configuration"),
                                  tr("Could not save the engine configuration."));
@@ -1726,8 +1795,9 @@ void MainWindow::configureEngine() {
         return;
     }
 
-    // A local engine replaces any remote engine selection.
+    // A local engine replaces any remote or built-in engine selection.
     gameController_->clearRemoteEngine();
+    config_.setUseBuiltinEngine(false);
     config_.setRemoteEngine(QString(), 9000, QString());
 
     const bool sameLoadedEngine = uciEngine()->isConnected() &&
@@ -1776,7 +1846,8 @@ void MainWindow::configureRemoteEngine() {
     gameController_->setRemoteEngine(host, port, engineId, dialog.engineName(),
                                      accessKey);
 
-    // The remote engine replaces any local engine selection.
+    // The remote engine replaces any local or built-in engine selection.
+    config_.setUseBuiltinEngine(false);
     config_.setUciEnginePath(QString());
     config_.setRemoteEngine(host, port, engineId,
                             dialog.engineName(), dialog.engineVersion(),
@@ -1788,7 +1859,110 @@ void MainWindow::configureRemoteEngine() {
     }
 }
 
+void MainWindow::configureBuiltinEngine() {
+    BuiltinEngineDialog dialog(config_.builtinThreads(),
+                               config_.builtinHashMb(),
+                               config_.builtinUseNnue(),
+                               config_.builtinNnuePath(),
+                               this);
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    config_.setBuiltinThreads(dialog.threads());
+    config_.setBuiltinHashMb(dialog.hashMegabytes());
+    config_.setBuiltinUseNnue(dialog.useNnue());
+    config_.setBuiltinNnuePath(dialog.nnuePath());
+
+    if (builtinEngine() != nullptr) {
+        builtinEngine()->setThreads(config_.builtinThreads());
+        builtinEngine()->setHashMegabytes(config_.builtinHashMb());
+        builtinEngine()->setUseNnue(config_.builtinUseNnue());
+        QString nnueError;
+        if (!builtinEngine()->setNnuePath(config_.builtinNnuePath(), &nnueError)) {
+            QMessageBox::warning(
+                this,
+                tr("Built-in engine"),
+                nnueError.isEmpty()
+                    ? tr("Could not load the selected NNUE network file.")
+                    : nnueError);
+        }
+    }
+
+    const bool alreadyActive = gameController_->isUsingBuiltinEngine() &&
+                               builtinEngine() != nullptr &&
+                               builtinEngine()->isConnected();
+    if (alreadyActive) {
+        if (engineOutputWidget_) {
+            engineOutputWidget_->setEngineName(builtinEngine()->engineName());
+        }
+        config_.setUseBuiltinEngine(true);
+        if (!config_.save()) {
+            QMessageBox::warning(this, tr("Engine configuration"),
+                                 tr("Could not save the engine configuration."));
+        }
+        if (gameController_->isEngineAnalyzing() &&
+            !gameController_->isGameAuditActive() &&
+            !gameController_->isComputerGameActive()) {
+            gameController_->startAnalysis();
+        }
+        return;
+    }
+
+    loadBuiltinEngine();
+}
+
 void MainWindow::configureUciOptions() {
+    if (builtinEngine() != nullptr && builtinEngine()->isConnected()) {
+        const QList<UciOption> options = builtinEngine()->options();
+        UciOptionsDialog dialog(builtinEngine()->engineName(), options,
+                                builtinEngine()->currentOptionValues(), this);
+        if (dialog.exec() != QDialog::Accepted) {
+            return;
+        }
+
+        const QMap<QString, QString> values = dialog.optionValues();
+        for (const UciOption &option : options) {
+            if (option.type != UciOption::Type::Button && values.contains(option.name)) {
+                builtinEngine()->setOption(option.name, values.value(option.name));
+            }
+        }
+        bool ok = false;
+        if (const int threads = values.value(QStringLiteral("Threads")).toInt(&ok); ok) {
+            config_.setBuiltinThreads(threads);
+        }
+        if (const int hash = values.value(QStringLiteral("Hash")).toInt(&ok); ok) {
+            config_.setBuiltinHashMb(hash);
+        }
+        if (values.contains(QStringLiteral("Use NNUE"))) {
+            const QString useNnueStr = values.value(QStringLiteral("Use NNUE"));
+            config_.setBuiltinUseNnue(
+                useNnueStr.compare(QStringLiteral("true"), Qt::CaseInsensitive) == 0 ||
+                useNnueStr == QStringLiteral("1"));
+        }
+        if (values.contains(QStringLiteral("EvalFile"))) {
+            const QString evalFile = values.value(QStringLiteral("EvalFile")).trimmed();
+            config_.setBuiltinNnuePath(
+                evalFile.compare(QStringLiteral("<empty>"), Qt::CaseInsensitive) == 0
+                    ? QString()
+                    : evalFile);
+        }
+        if (engineOutputWidget_) {
+            engineOutputWidget_->setEngineName(
+                BuiltinEngine::displayNameForEvaluator(config_.builtinUseNnue()));
+        }
+        if (!config_.save()) {
+            QMessageBox::warning(this, tr("Engine configuration"),
+                                 tr("Could not save the engine configuration."));
+        }
+        if (gameController_->isEngineAnalyzing() &&
+            !gameController_->isGameAuditActive() &&
+            !gameController_->isComputerGameActive()) {
+            gameController_->startAnalysis();
+        }
+        return;
+    }
+
     QList<UciOption> options;
     QString engineName;
     if (uciEngine() != nullptr && uciEngine()->isConnected()) {
@@ -2234,7 +2408,25 @@ void MainWindow::setShowCentreLine(bool show) {
     config_.save();
 }
 
+void MainWindow::applyBuiltinEngineConfig() {
+    if (builtinEngine() == nullptr) {
+        return;
+    }
+    builtinEngine()->setThreads(config_.builtinThreads());
+    builtinEngine()->setHashMegabytes(config_.builtinHashMb());
+    builtinEngine()->setUseNnue(config_.builtinUseNnue());
+    QString nnueError;
+    if (!builtinEngine()->setNnuePath(config_.builtinNnuePath(), &nnueError) &&
+        !nnueError.isEmpty()) {
+        setActivityMessage(nnueError);
+    }
+}
+
 void MainWindow::applyConfiguredEngineOptions() {
+    if (builtinEngine() != nullptr && builtinEngine()->isConnected()) {
+        return;
+    }
+
     const QMap<QString, QString> configuredOptions = config_.uciEngineOptions();
 
     if (uciEngine() != nullptr && uciEngine()->isConnected()) {
@@ -2757,6 +2949,14 @@ void MainWindow::setupUi() {
                         tr("Select a remote engine on a chessgateway server"));
     connect(configureRemoteEngineAction_, &QAction::triggered,
             this, &MainWindow::configureRemoteEngine);
+
+    configureBuiltinEngineAction_ = menuEngine->addAction(tr("Built-in Engine..."));
+    configureBuiltinEngineAction_->setObjectName(QStringLiteral("configureBuiltinEngineAction"));
+    configureToolAction(configureBuiltinEngineAction_,
+                        QStringLiteral(":/icons/toolbar-configure.svg"),
+                        tr("Select and configure the built-in chess engine"));
+    connect(configureBuiltinEngineAction_, &QAction::triggered,
+            this, &MainWindow::configureBuiltinEngine);
 
     configureEngineAction_ = menuEngine->addAction(tr("Configure"));
     configureToolAction(configureEngineAction_,

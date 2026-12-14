@@ -37,6 +37,26 @@ public:
     [[nodiscard]] QString uciEnginePath() const;
     void setUciEnginePath(const QString &path);
 
+    // True when the built-in engine is selected as the active analysis engine
+    // (mutually exclusive with a local UCI executable or a remote engine).
+    [[nodiscard]] bool useBuiltinEngine() const;
+    void setUseBuiltinEngine(bool enabled);
+
+    // Configuration of the built-in engine: threads (0 = automatic, 1..16),
+    // transposition table size in MB (4..256), NNUE toggle, and optional
+    // custom .nnue network path (empty uses the default bundled/detected one).
+    [[nodiscard]] int builtinThreads() const;
+    void setBuiltinThreads(int threads);
+
+    [[nodiscard]] int builtinHashMb() const;
+    void setBuiltinHashMb(int megabytes);
+
+    [[nodiscard]] bool builtinUseNnue() const;
+    void setBuiltinUseNnue(bool enabled);
+
+    [[nodiscard]] QString builtinNnuePath() const;
+    void setBuiltinNnuePath(const QString &path);
+
     [[nodiscard]] QMap<QString, QString> uciEngineOptions() const;
     void setUciEngineOptions(const QMap<QString, QString> &options);
 
@@ -175,6 +195,11 @@ public:
 private:
     QString filePath_;
     QString uciEnginePath_;
+    bool useBuiltinEngine_ = false;
+    int builtinThreads_ = 0;
+    int builtinHashMb_ = 32;
+    bool builtinUseNnue_ = true;
+    QString builtinNnuePath_;
     QMap<QString, QString> uciEngineOptions_;
     QString remoteEngineHost_;
     quint16 remoteEnginePort_ = 9000;

@@ -197,6 +197,8 @@ add_library(chesscore OBJECT
         appconfig.h
         book.cpp
         book.h
+        builtinengine.cpp
+        builtinengine.h
         builtinengineworker.cpp
         builtinengineworker.h
         computergamesettings.cpp
@@ -301,6 +303,8 @@ target_link_libraries(chessui PUBLIC Qt6::Widgets Qt6::Svg chesscore)
 add_library(chessapp OBJECT
         analysisreportdialog.cpp
         analysisreportdialog.h
+        builtinenginedialog.cpp
+        builtinenginedialog.h
         computergamedialog.cpp
         computergamedialog.h
         engineconfigurationdialog.cpp
@@ -367,6 +371,8 @@ if (TARGET Qt6::lupdate AND TARGET Qt6::lrelease AND EXISTS "${CMAKE_CURRENT_SOU
                 auditreports.cpp auditreports.h
                 book.cpp book.h
                 analysisreportdialog.cpp analysisreportdialog.h
+                builtinengine.cpp builtinengine.h
+                builtinenginedialog.cpp builtinenginedialog.h
                 computergamedialog.cpp computergamedialog.h
                 computergamesettings.cpp computergamesettings.h
                 engineconfigurationdialog.cpp engineconfigurationdialog.h
@@ -536,6 +542,12 @@ if (TARGET Qt6::Test AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     )
     target_link_libraries(EngineBackendTest PRIVATE chesscore Qt6::Test)
     add_test(NAME EngineBackendTest COMMAND EngineBackendTest)
+
+    qt_add_executable(BuiltinEngineTest
+            tests/builtinengine_test.cpp
+    )
+    target_link_libraries(BuiltinEngineTest PRIVATE chessapp chesscore chessui chessvision Qt6::Test)
+    add_test(NAME BuiltinEngineTest COMMAND BuiltinEngineTest)
 
     qt_add_executable(UciEngineTest
             tests/uciengine_test.cpp

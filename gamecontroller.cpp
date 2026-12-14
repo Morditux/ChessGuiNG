@@ -8,6 +8,7 @@
 
 #include <functional>
 
+#include "builtinengine.h"
 #include "builtinengineworker.h"
 #include "curveworker.h"
 
@@ -34,7 +35,8 @@ namespace {
 GameController::GameController(QObject *parent)
     : QObject(parent)
     , engine_(new UciEngine(this))
-    , gateway_(new ChessGatewayClient(this)) {
+    , gateway_(new ChessGatewayClient(this))
+    , builtinEngine_(new BuiltinEngine(this)) {
     plyAnnotations_.resize(1);
 
     // The curve runs one search per ply, so it lives on its own thread. The
@@ -101,9 +103,21 @@ GameController::GameController(QObject *parent)
             this, &GameController::onEngineTimedMove);
     connect(gateway_, &EngineBackend::bestMoveReceived,
             this, &GameController::onAuditBestMove);
+
+    connect(builtinEngine_, &EngineBackend::stateChanged,
+            this, [this](EngineBackend::State) { handleEngineStateChanged(); });
+    connect(builtinEngine_, &EngineBackend::analysisUpdated,
+            this, &GameController::onAnalysisLine);
+    connect(builtinEngine_, &EngineBackend::timedBestMoveReceived,
+            this, &GameController::onEngineTimedMove);
+    connect(builtinEngine_, &EngineBackend::bestMoveReceived,
+            this, &GameController::onAuditBestMove);
 }
 
 GameController::~GameController() {
+    if (builtinEngine_ != nullptr) {
+        builtinEngine_->stopEngine();
+    }
     if (builtinWorker_ != nullptr) {
         builtinWorker_->stop();
     }
@@ -160,6 +174,7 @@ void GameController::handleEngineStateChanged() {
 }
 
 bool GameController::startEngine(const QString &executablePath) {
+    builtinEngine_->stopEngine();
     activeBackend_ = nullptr;
     const bool started = engine_->startEngine(executablePath);
     if (started) {
@@ -168,9 +183,21 @@ bool GameController::startEngine(const QString &executablePath) {
     return started;
 }
 
+bool GameController::startBuiltinEngine() {
+    engine_->stopEngine();
+    gateway_->disconnectFromHost();
+    activeBackend_ = nullptr;
+    const bool started = builtinEngine_->startEngine();
+    if (started) {
+        activeBackend_ = builtinEngine_;
+    }
+    return started;
+}
+
 void GameController::stopEngine() {
     engine_->stopEngine();
     gateway_->disconnectFromHost();
+    builtinEngine_->stopEngine();
     activeBackend_ = nullptr;
 }
 
@@ -182,6 +209,10 @@ ChessGatewayClient *GameController::gatewayClient() const {
     return gateway_;
 }
 
+BuiltinEngine *GameController::builtinEngine() const {
+    return builtinEngine_;
+}
+
 bool GameController::isEngineConnected() const {
     const EngineBackend *backend = activeBackendForCommands();
     return backend != nullptr && backend->isOperational();
@@ -190,6 +221,11 @@ bool GameController::isEngineConnected() const {
 bool GameController::isEngineAnalyzing() const {
     const EngineBackend *backend = activeBackendForCommands();
     return backend != nullptr && backend->isAnalyzing();
+}
+
+bool GameController::isUsingBuiltinEngine() const {
+    return selectedBackend() == builtinEngine_ &&
+           builtinEngine_->state() != EngineBackend::State::Disconnected;
 }
 
 UciEngine::State GameController::engineState() const {
@@ -1735,6 +1771,9 @@ EngineBackend *GameController::selectedBackend() const {
     }
     if (gateway_->state() != EngineBackend::State::Disconnected) {
         return gateway_;
+    }
+    if (builtinEngine_->state() != EngineBackend::State::Disconnected) {
+        return builtinEngine_;
     }
     return nullptr;
 }

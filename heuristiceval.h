@@ -274,6 +274,19 @@ public:
     static void setTranspositionTableMegabytes(int megabytes);
     [[nodiscard]] static int transpositionTableMegabytes();
 
+    // Per-iteration progress reported during iterative deepening. Scores are
+    // from the side-to-move's perspective (matching UCI `info score cp/mate`).
+    struct IterationInfo {
+        int depth = 0;
+        int seldepth = 0;
+        int multiPv = 1; // 1-based PV index
+        int centipawns = 0;
+        std::optional<int> mateIn;
+        qint64 nodes = 0;
+        qint64 elapsedMilliseconds = 0;
+        std::vector<Rules::Move> principalVariation;
+    };
+
     // Limits a search has to respect. Zero disables the matching limit, and
     // `shouldStop` lets a caller cancel a search from another thread; it is
     // polled while the search runs.
@@ -281,8 +294,17 @@ public:
         int maxNodes = 0;
         int maxMilliseconds = 0;
         int softMilliseconds = 0;
+        // Upper bound on worker threads for this search (0 follows
+        // HeuristicEval::searchThreads()).
+        int maxThreads = 0;
+        // Number of principal variations to search and report (clamped 1..8).
+        int multiPv = 1;
         bool singleThreaded = false;
+        // When false, forces the classical evaluator even if an NNUE network
+        // is loaded.
+        bool useNnue = true;
         std::function<bool()> shouldStop;
+        std::function<void(const IterationInfo &)> onIteration;
     };
 
     // Per-term contributions of the classical evaluation, from White's
