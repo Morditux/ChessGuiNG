@@ -1,20 +1,29 @@
 //
-// Developer probe for the classical evaluator.
+// Developer probe and deterministic benchmark tool for the internal engine.
 //
 //   evalprobe breakdown < positions.txt   per-term breakdown of every position
-//   evalprobe bench                       node throughput and evaluation cost
+//   evalprobe bench [options]             deterministic 36-position engine bench
+//     --depth N        search depth (default: 8)
+//     --qdepth N       quiescence depth (default: 8)
+//     --threads N      worker threads (default: 1, strictly deterministic)
+//     --hash MB        transposition table size in MB (default: 32)
+//     --classical      force classical evaluation even if NNUE is available
+//     --nnue PATH      load a specific .nnue network file
+//     --verbose, -v    print per-position breakdown
+//     --micro          also run static evaluation micro-benchmarks
 //   evalprobe score < positions.txt       static score of every position
-//   any command also takes `key=value` arguments that override a weight of the
-//   evaluation (the keys of chessGui.conf) before it runs, for experiments
 //   evalprobe kpk < fens.txt              win/draw of king-pawn-king positions
 //   evalprobe signature DEPTH < fens.txt  cold single-thread search signature
 //                                         (score, move, nodes, mate distance),
 //                                         the values the reference tests pin
+//   Any command also takes `key=value` arguments that override a weight of the
+//   classical evaluation (the keys of chessGui.conf) before it runs.
 //
 // Position files hold one "label | FEN" per line; blank lines and lines
 // starting with '#' are skipped. Build it with -DCHESSGUI_BUILD_TOOLS=ON.
 //
 
+#include "benchpositions.h"
 #include "evalparamfields.h"
 #include "fastboard.h"
 #include "heuristiceval.h"
@@ -25,27 +34,17 @@
 #include <QCoreApplication>
 #include <QString>
 
+#include <algorithm>
 #include <chrono>
+#include <clocale>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace {
-
-struct BenchPosition {
-    const char *label;
-    const char *fen;
-};
-
-constexpr BenchPosition BenchPositions[] = {
-    {"middlegame",
-     "r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N2N2/PP2BPPP/R2QKB1R w KQ - 0 9"},
-    {"rook ending", "8/5pk1/6p1/3R4/1r5P/6P1/5PK1/8 w - - 0 40"},
-    {"opening", "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"},
-    {"tactical",
-     "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"},
-};
 
 std::string trim(const std::string &text) {
     const auto first = text.find_first_not_of(" \t\r\n");
@@ -55,6 +54,37 @@ std::string trim(const std::string &text) {
     const auto last = text.find_last_not_of(" \t\r\n");
     return text.substr(first, last - first + 1);
 }
+
+constexpr std::uint64_t FnvOffsetBasis = 14695981039346656037ULL;
+constexpr std::uint64_t FnvPrime = 1099511628211ULL;
+
+void fnvMixU64(std::uint64_t &hash, std::uint64_t value) {
+    for (int i = 0; i < 8; ++i) {
+        hash ^= (value & 0xFFu);
+        hash *= FnvPrime;
+        value >>= 8;
+    }
+}
+
+void fnvMixString(std::uint64_t &hash, const std::string &s) {
+    for (unsigned char c : s) {
+        hash ^= c;
+        hash *= FnvPrime;
+    }
+    hash ^= 0xFFu;
+    hash *= FnvPrime;
+}
+
+struct BenchOptions {
+    int depth = 8;
+    int qdepth = 8;
+    int threads = 1;
+    int hashMb = 32;
+    bool classical = false;
+    bool verbose = false;
+    bool micro = false;
+    std::string nnuePath;
+};
 
 int breakdownCommand() {
     std::string line;
@@ -181,36 +211,12 @@ int signatureCommand(int depth) {
     return 0;
 }
 
-int benchCommand() {
+void runMicroBenchmarks(bool nnueLoaded) {
     using Clock = std::chrono::steady_clock;
-    HeuristicEval::setSearchThreads(1);
-
-    std::printf("%-12s %5s %10s %8s %9s %7s  %s\n", "position", "depth",
-                "nodes", "ms", "knodes/s", "score", "move");
-    for (const BenchPosition &position : BenchPositions) {
-        Rules rules;
-        if (!rules.loadFen(QString::fromLatin1(position.fen))) {
-            std::printf("%-12s illegal FEN\n", position.label);
-            continue;
-        }
-        for (int depth = 4; depth <= 6; ++depth) {
-            HeuristicEval::clearSearchCache();
-            const auto start = Clock::now();
-            const auto result = HeuristicEval::search(rules, depth);
-            const double ms = std::chrono::duration<double, std::milli>(
-                                  Clock::now() - start).count();
-            const QString move =
-                result.bestMove ? Rules::toUci(*result.bestMove) : QString();
-            std::printf("%-12s %5d %10d %8.0f %9.0f %+7d  %s\n", position.label,
-                        depth, result.nodes, ms,
-                        ms > 0 ? result.nodes / ms : 0.0, result.centipawns,
-                        move.toLatin1().constData());
-        }
-    }
-
     Rules rules;
-    rules.loadFen(QString::fromLatin1(BenchPositions[0].fen));
+    rules.loadFen(QString::fromLatin1(BenchSuite::Positions[3].fen));
     constexpr int Calls = 200000;
+
     long long sink = 0;
     const auto start = Clock::now();
     for (int i = 0; i < Calls; ++i) {
@@ -218,69 +224,257 @@ int benchCommand() {
     }
     const double us = std::chrono::duration<double, std::micro>(
                           Clock::now() - start).count();
-    std::printf("evaluateCentipawns: %.2f us per call (%d calls, checksum %lld)\n",
-                us / Calls, Calls, sink);
+    std::printf("\nMicro-benchmarks (%d calls on %s):\n", Calls,
+                BenchSuite::Positions[3].label);
+    std::printf("  evaluateCentipawns:           %.3f us/call (checksum %lld)\n",
+                us / Calls, sink);
 
-    const QString nnuePath = Nnue::findDefaultNetworkPath();
-    if (!nnuePath.isEmpty() && Nnue::loadActiveNetwork(nnuePath)) {
+    if (nnueLoaded) {
         const auto net = Nnue::activeNetwork();
-        std::printf("\nNNUE (%s):\n", Nnue::activeSimdBackend());
-        std::printf("%-12s %5s %10s %8s %9s %7s  %s\n", "position", "depth",
-                    "nodes", "ms", "knodes/s", "score", "move");
-        for (const BenchPosition &position : BenchPositions) {
-            Rules posRules;
-            if (!posRules.loadFen(QString::fromLatin1(position.fen))) {
-                continue;
-            }
-            for (int depth = 4; depth <= 6; ++depth) {
-                HeuristicEval::clearSearchCache();
-                const auto s = Clock::now();
-                const auto res = HeuristicEval::search(posRules, depth);
-                const double ms = std::chrono::duration<double, std::milli>(
-                                      Clock::now() - s).count();
-                const QString move =
-                    res.bestMove ? Rules::toUci(*res.bestMove) : QString();
-                std::printf("%-12s %5d %10d %8.0f %9.0f %+7d  %s\n",
-                            position.label, depth, res.nodes, ms,
-                            ms > 0 ? res.nodes / ms : 0.0, res.centipawns,
-                            move.toLatin1().constData());
-            }
-        }
-        const HeuristicSearch::FastBoard fb =
-            HeuristicSearch::FastBoard::fromRules(rules);
-        long long nnueSink = 0;
-        const auto ns = Clock::now();
-        for (int i = 0; i < Calls; ++i) {
-            nnueSink += net->evaluateBoard(fb);
-        }
-        const double nus = std::chrono::duration<double, std::micro>(
-                               Clock::now() - ns).count();
-        std::printf("nnue evaluateBoard: %.2f us per call (%d calls, checksum %lld)\n",
-                    nus / Calls, Calls, nnueSink);
+        if (net != nullptr) {
+            const HeuristicSearch::FastBoard fb =
+                HeuristicSearch::FastBoard::fromRules(rules);
 
-        Nnue::Accumulator acc;
-        net->refreshAccumulator(fb, acc);
-        long long incSink = 0;
-        const auto is = Clock::now();
-        for (int i = 0; i < Calls; ++i) {
-            incSink += net->evaluateFromAccumulator(fb, acc);
+            long long nnueSink = 0;
+            const auto ns = Clock::now();
+            for (int i = 0; i < Calls; ++i) {
+                nnueSink += net->evaluateBoard(fb);
+            }
+            const double nus = std::chrono::duration<double, std::micro>(
+                                   Clock::now() - ns).count();
+            std::printf("  nnue evaluateBoard:           %.3f us/call (checksum %lld)\n",
+                        nus / Calls, nnueSink);
+
+            Nnue::Accumulator acc;
+            net->refreshAccumulator(fb, acc);
+            long long incSink = 0;
+            const auto is = Clock::now();
+            for (int i = 0; i < Calls; ++i) {
+                incSink += net->evaluateFromAccumulator(fb, acc);
+            }
+            const double ius = std::chrono::duration<double, std::micro>(
+                                   Clock::now() - is).count();
+            std::printf("  nnue evaluateFromAccumulator: %.3f us/call (checksum %lld)\n",
+                        ius / Calls, incSink);
         }
-        const double ius = std::chrono::duration<double, std::micro>(
-                               Clock::now() - is).count();
-        std::printf("nnue evaluateFromAccumulator: %.2f us per call (%d calls, checksum %lld)\n",
-                    ius / Calls, Calls, incSink);
+    }
+}
+
+int benchCommand(const BenchOptions &opts) {
+    using Clock = std::chrono::steady_clock;
+
+    const int depth = std::clamp(opts.depth, 1, 64);
+    const int qdepth = std::clamp(opts.qdepth, 0, 64);
+    const int threads = std::clamp(opts.threads, 1, 16);
+    const int hashMb = std::clamp(opts.hashMb, 4, 256);
+
+    HeuristicEval::setTranspositionTableMegabytes(hashMb);
+    HeuristicEval::setSearchThreads(threads);
+
+    bool nnueLoaded = false;
+    if (!opts.classical) {
+        QString nnuePath = opts.nnuePath.empty()
+                               ? Nnue::findDefaultNetworkPath()
+                               : QString::fromStdString(opts.nnuePath);
+        if (!nnuePath.isEmpty()) {
+            QString err;
+            if (!Nnue::loadActiveNetwork(nnuePath, &err)) {
+                std::fprintf(stderr, "Failed to load NNUE network '%s': %s\n",
+                             nnuePath.toLocal8Bit().constData(),
+                             err.toLocal8Bit().constData());
+                if (!opts.nnuePath.empty()) {
+                    return 1;
+                }
+            } else {
+                nnueLoaded = true;
+            }
+        }
+    } else {
+        Nnue::unloadActiveNetwork();
+    }
+
+    const bool useNnue = !opts.classical && nnueLoaded;
+    std::printf("ChessGui Engine Benchmark\n");
+    std::printf("  Evaluator : %s%s\n",
+                useNnue ? "NNUE" : "Classical",
+                useNnue ? (std::string(" (") + Nnue::activeSimdBackend() + ")").c_str()
+                        : "");
+    std::printf("  Settings  : depth=%d qdepth=%d threads=%d hash=%dMB positions=%zu\n",
+                depth, qdepth, threads, hashMb, BenchSuite::Positions.size());
+
+    if (opts.verbose) {
+        std::printf("\n%-20s %-12s %5s %10s %9s %10s %7s  %s\n",
+                    "position", "category", "depth", "nodes", "ms",
+                    "nps", "score", "move");
+    }
+
+    std::uint64_t totalNodes = 0;
+    double totalMs = 0.0;
+    int totalCompletedDepth = 0;
+    int validPositions = 0;
+    std::uint64_t signature = FnvOffsetBasis;
+    std::vector<double> perPosNps;
+    perPosNps.reserve(BenchSuite::Positions.size());
+
+    HeuristicEval::SearchLimits limits;
+    limits.maxThreads = threads;
+    limits.singleThreaded = (threads == 1);
+    limits.useNnue = useNnue;
+
+    // Warm up lazy static tables (TT allocation, KpkBitbase) before timing.
+    {
+        Rules warmup;
+        warmup.loadFen(QString::fromLatin1(BenchSuite::Positions[0].fen));
+        (void)HeuristicEval::search(warmup, std::min(depth, 6), 0, limits);
+        Rules kpkWarmup;
+        kpkWarmup.loadFen(QString::fromLatin1(BenchSuite::Positions[34].fen));
+        (void)HeuristicEval::evaluateCentipawns(kpkWarmup);
+    }
+
+    for (const BenchSuite::Position &pos : BenchSuite::Positions) {
+        Rules rules;
+        if (!rules.loadFen(QString::fromLatin1(pos.fen))) {
+            std::fprintf(stderr, "ERROR: illegal benchmark FEN '%s': %s\n",
+                         pos.label, pos.fen);
+            return 1;
+        }
+
+        HeuristicEval::clearSearchCache();
+        const auto start = Clock::now();
+        const auto res = HeuristicEval::search(rules, depth, qdepth, limits);
+        const double ms = std::chrono::duration<double, std::milli>(
+                              Clock::now() - start).count();
+
+        const double nps = ms > 0.0 ? (static_cast<double>(res.nodes) * 1000.0 / ms)
+                                    : 0.0;
+        const std::string moveStr =
+            res.bestMove ? Rules::toUci(*res.bestMove).toStdString() : "-";
+
+        totalNodes += static_cast<std::uint64_t>(std::max(0, res.nodes));
+        totalMs += ms;
+        totalCompletedDepth += res.depth;
+        ++validPositions;
+        perPosNps.push_back(nps);
+
+        fnvMixU64(signature, static_cast<std::uint64_t>(res.nodes));
+        fnvMixU64(signature, static_cast<std::uint64_t>(static_cast<std::int64_t>(res.centipawns)));
+        fnvMixU64(signature, static_cast<std::uint64_t>(static_cast<std::int64_t>(res.mateIn.value_or(0))));
+        fnvMixString(signature, moveStr);
+
+        if (opts.verbose) {
+            std::printf("%-20s %-12s %5d %10d %9.2f %10.0f %+7d  %s\n",
+                        pos.label, pos.category, res.depth, res.nodes, ms,
+                        nps, res.centipawns, moveStr.c_str());
+        }
+    }
+
+    const double overallNps =
+        totalMs > 0.0 ? (static_cast<double>(totalNodes) * 1000.0 / totalMs) : 0.0;
+    double medianNps = 0.0;
+    if (!perPosNps.empty()) {
+        std::sort(perPosNps.begin(), perPosNps.end());
+        const std::size_t mid = perPosNps.size() / 2;
+        medianNps = (perPosNps.size() % 2 == 1)
+                        ? perPosNps[mid]
+                        : 0.5 * (perPosNps[mid - 1] + perPosNps[mid]);
+    }
+    const double meanDepth =
+        validPositions > 0
+            ? static_cast<double>(totalCompletedDepth) / validPositions
+            : 0.0;
+
+    std::printf("\nSummary:\n");
+    std::printf("  Positions   : %d\n", validPositions);
+    std::printf("  Mean depth  : %.2f\n", meanDepth);
+    std::printf("  Total nodes : %llu\n",
+                static_cast<unsigned long long>(totalNodes));
+    std::printf("  Total time  : %.1f ms\n", totalMs);
+    std::printf("  Overall NPS : %.0f nps\n", overallNps);
+    std::printf("  Median NPS  : %.0f nps\n", medianNps);
+    std::printf("  Signature   : %016llx\n",
+                static_cast<unsigned long long>(signature));
+    std::printf("%llu nodes %.0f nps\n",
+                static_cast<unsigned long long>(totalNodes), overallNps);
+
+    if (opts.micro) {
+        runMicroBenchmarks(nnueLoaded);
+    }
+
+    if (nnueLoaded) {
         Nnue::unloadActiveNetwork();
     }
     return 0;
 }
 
-} // namespace
+bool parseBenchArgs(int argc, char **argv, BenchOptions &opts,
+                    std::vector<std::string> &overrides) {
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto consumeValue = [&](const std::string &flag, std::string &out) -> bool {
+            if (arg == flag) {
+                if (i + 1 >= argc) {
+                    std::fprintf(stderr, "missing value for %s\n", flag.c_str());
+                    return false;
+                }
+                out = argv[++i];
+                return true;
+            }
+            const std::string prefix = flag + "=";
+            if (arg.rfind(prefix, 0) == 0) {
+                out = arg.substr(prefix.size());
+                return true;
+            }
+            return false;
+        };
 
-// Applies the `key=value` arguments to the evaluation weights.
-bool applyOverrides(int argc, char **argv) {
+        std::string val;
+        if (arg == "--classical") {
+            opts.classical = true;
+        } else if (arg == "--verbose" || arg == "-v") {
+            opts.verbose = true;
+        } else if (arg == "--micro") {
+            opts.micro = true;
+        } else if (arg == "--depth" || arg.rfind("--depth=", 0) == 0) {
+            if (!consumeValue("--depth", val)) {
+                return false;
+            }
+            opts.depth = std::atoi(val.c_str());
+        } else if (arg == "--qdepth" || arg.rfind("--qdepth=", 0) == 0) {
+            if (!consumeValue("--qdepth", val)) {
+                return false;
+            }
+            opts.qdepth = std::atoi(val.c_str());
+        } else if (arg == "--threads" || arg.rfind("--threads=", 0) == 0) {
+            if (!consumeValue("--threads", val)) {
+                return false;
+            }
+            opts.threads = std::atoi(val.c_str());
+        } else if (arg == "--hash" || arg.rfind("--hash=", 0) == 0) {
+            if (!consumeValue("--hash", val)) {
+                return false;
+            }
+            opts.hashMb = std::atoi(val.c_str());
+        } else if (arg == "--nnue" || arg.rfind("--nnue=", 0) == 0) {
+            if (!consumeValue("--nnue", val)) {
+                return false;
+            }
+            opts.nnuePath = val;
+        } else if (arg.find('=') != std::string::npos && arg[0] != '-') {
+            overrides.push_back(arg);
+        } else {
+            std::fprintf(stderr, "unknown bench argument: %s\n", arg.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool applyOverrides(const std::vector<std::string> &overrides) {
+    if (overrides.empty()) {
+        return true;
+    }
     HeuristicEval::EvalParams params = HeuristicEval::params();
-    for (int index = 2; index < argc; ++index) {
-        const std::string argument = argv[index];
+    for (const std::string &argument : overrides) {
         const auto equals = argument.find('=');
         if (equals == std::string::npos) {
             continue;
@@ -301,17 +495,36 @@ bool applyOverrides(int argc, char **argv) {
     return true;
 }
 
+} // namespace
+
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
+    std::setlocale(LC_NUMERIC, "C");
     const std::string command = argc > 1 ? argv[1] : "";
-    if (!applyOverrides(argc, argv)) {
+
+    if (command == "bench" || command == "--bench") {
+        BenchOptions opts;
+        std::vector<std::string> overrides;
+        if (!parseBenchArgs(argc, argv, opts, overrides) ||
+            !applyOverrides(overrides)) {
+            return 2;
+        }
+        return benchCommand(opts);
+    }
+
+    std::vector<std::string> overrides;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg.find('=') != std::string::npos && arg[0] != '-') {
+            overrides.push_back(arg);
+        }
+    }
+    if (!applyOverrides(overrides)) {
         return 2;
     }
+
     if (command == "breakdown") {
         return breakdownCommand();
-    }
-    if (command == "bench") {
-        return benchCommand();
     }
     if (command == "score") {
         return scoreCommand();
@@ -322,10 +535,14 @@ int main(int argc, char **argv) {
     if (command == "signature" && argc > 2) {
         return signatureCommand(std::atoi(argv[2]));
     }
-    std::fprintf(stderr,
-                 "usage: evalprobe breakdown < positions.txt\n"
-                 "       evalprobe bench\n"
-                 "       evalprobe score < positions.txt\n"
-                 "       evalprobe signature DEPTH < fens.txt\n");
+    std::fprintf(
+        stderr,
+        "usage: evalprobe breakdown < positions.txt\n"
+        "       evalprobe bench [--depth N] [--qdepth N] [--threads N]\n"
+        "                       [--hash MB] [--classical] [--nnue PATH]\n"
+        "                       [--verbose] [--micro]\n"
+        "       evalprobe score < positions.txt\n"
+        "       evalprobe kpk < fens.txt\n"
+        "       evalprobe signature DEPTH < fens.txt\n");
     return 2;
 }
