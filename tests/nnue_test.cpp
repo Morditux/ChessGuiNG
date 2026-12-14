@@ -465,7 +465,15 @@ void NnueTest::testSimdBackendAndMultiPlySearch() {
 #if defined(__x86_64__) || defined(_M_X64)
 #if defined(__GNUC__) || defined(__clang__)
     if (__builtin_cpu_supports("avx2")) {
-        QCOMPARE(QString::fromLatin1(backend), QStringLiteral("AVX2"));
+        QString expected;
+        if (Nnue::isSimdBackendSupported(Nnue::SimdBackend::Avx512Vnni)) {
+            expected = QStringLiteral("AVX-512-VNNI");
+        } else if (Nnue::isSimdBackendSupported(Nnue::SimdBackend::Avx512)) {
+            expected = QStringLiteral("AVX-512");
+        } else {
+            expected = QStringLiteral("AVX2");
+        }
+        QCOMPARE(QString::fromLatin1(backend), expected);
     }
 #endif
 #endif
