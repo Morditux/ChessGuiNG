@@ -20,6 +20,7 @@ class NnueTest : public QObject {
 
 private slots:
     void testInvalidFileIsRejected();
+    void testSyntheticNetworkLazySearchAndNullMove();
     void testLoadAndEvaluateReferencePositions();
     void testColorSymmetry();
     void testIncrementalUpdateMatchesFullRefresh();
@@ -41,6 +42,117 @@ void NnueTest::testInvalidFileIsRejected() {
     QVERIFY(!net.loadFromFile(bogus.fileName(), &error));
     QVERIFY(!net.isLoaded());
     QVERIFY(!error.isEmpty());
+}
+
+void NnueTest::testSyntheticNetworkLazySearchAndNullMove() {
+    // Build a small deterministic valid Stockfish 16 HalfKAv2_hm .nnue file so
+    // incremental accumulator updates, FinnyTable, and zero-copy null-move
+    // indirection are always exercised even when CHESSGUI_DOWNLOAD_NNUE=OFF.
+    QTemporaryFile synthFile;
+    QVERIFY(synthFile.open());
+
+    auto writeU32 = [&synthFile](std::uint32_t v) {
+        char buf[4] = {
+            static_cast<char>(v & 0xFFu),
+            static_cast<char>((v >> 8) & 0xFFu),
+            static_cast<char>((v >> 16) & 0xFFu),
+            static_cast<char>((v >> 24) & 0xFFu),
+        };
+        return synthFile.write(buf, 4) == 4;
+    };
+    auto writeLeb128Small = [&synthFile, &writeU32](std::size_t count,
+                                                    std::uint32_t seed) {
+        static constexpr char Magic[] = "COMPRESSED_LEB128";
+        if (synthFile.write(Magic, 17) != 17 ||
+            !writeU32(static_cast<std::uint32_t>(count))) {
+            return false;
+        }
+        // Single-byte signed LEB128 values in [-64, 63] have MSB=0.
+        QByteArray chunk(65536, '\0');
+        std::size_t written = 0;
+        std::uint32_t state = seed;
+        while (written < count) {
+            const std::size_t n =
+                std::min<std::size_t>(static_cast<std::size_t>(chunk.size()),
+                                      count - written);
+            char *dst = chunk.data();
+            for (std::size_t i = 0; i < n; ++i) {
+                state = state * 1664525u + 1013904223u;
+                const int val = static_cast<int>((state >> 26) & 31u) - 16; // [-16, 15]
+                dst[i] = static_cast<char>(val & 0x7F);
+            }
+            if (synthFile.write(dst, static_cast<qint64>(n)) !=
+                static_cast<qint64>(n)) {
+                return false;
+            }
+            written += n;
+        }
+        return true;
+    };
+
+    QVERIFY(writeU32(Nnue::ExpectedVersion));
+    QVERIFY(writeU32(0u));
+    const QByteArray desc("synthetic-test");
+    QVERIFY(writeU32(static_cast<std::uint32_t>(desc.size())));
+    QCOMPARE(synthFile.write(desc), desc.size());
+    QVERIFY(writeU32(Nnue::ExpectedFeatureHash));
+
+    QVERIFY(writeLeb128Small(Nnue::L1, 1u));
+    QVERIFY(writeLeb128Small(
+        static_cast<std::size_t>(Nnue::InputDimensions) * Nnue::L1, 2u));
+    QVERIFY(writeLeb128Small(
+        static_cast<std::size_t>(Nnue::InputDimensions) * Nnue::PsqtBuckets, 3u));
+
+    const QByteArray zeroFc0Bias(Nnue::L2Padded * 4, '\0');
+    const QByteArray onesFc0W(Nnue::L2Padded * Nnue::L1, '\x01');
+    const QByteArray zeroFc1Bias(Nnue::L3 * 4, '\0');
+    const QByteArray onesFc1W(Nnue::L3 * Nnue::L2Input, '\x01');
+    const QByteArray onesFc2W(Nnue::L3, '\x01');
+    for (int s = 0; s < Nnue::LayerStacks; ++s) {
+        QVERIFY(writeU32(Nnue::ExpectedStackHash));
+        QCOMPARE(synthFile.write(zeroFc0Bias), zeroFc0Bias.size());
+        QCOMPARE(synthFile.write(onesFc0W), onesFc0W.size());
+        QCOMPARE(synthFile.write(zeroFc1Bias), zeroFc1Bias.size());
+        QCOMPARE(synthFile.write(onesFc1W), onesFc1W.size());
+        QVERIFY(writeU32(0u)); // fc2Bias
+        QCOMPARE(synthFile.write(onesFc2W), onesFc2W.size());
+    }
+    QVERIFY(synthFile.flush());
+
+    QString error;
+    QVERIFY2(Nnue::loadActiveNetwork(synthFile.fileName(), &error),
+             qPrintable(error));
+    QVERIFY(Nnue::activeNetwork() != nullptr);
+
+    // Search a rich tactical position at depth 6 (exercises NMP null-moves,
+    // king moves, captures, promotions, and lazy accumulator chains) and
+    // verify strict single-threaded determinism.
+    Rules kiwipete;
+    QVERIFY(kiwipete.loadFen(QStringLiteral(
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")));
+
+    HeuristicEval::SearchLimits limits;
+    limits.singleThreaded = true;
+    limits.maxThreads = 1;
+    limits.useNnue = true;
+
+    HeuristicEval::clearSearchCache();
+    const auto r1 = HeuristicEval::search(kiwipete, 6, 4, limits);
+    HeuristicEval::clearSearchCache();
+    const auto r2 = HeuristicEval::search(kiwipete, 6, 4, limits);
+
+    QVERIFY(r1.bestMove.has_value());
+    QVERIFY(kiwipete.isValidMove(*r1.bestMove));
+    QCOMPARE(r1.nodes, r2.nodes);
+    QCOMPARE(r1.centipawns, r2.centipawns);
+    QVERIFY(r2.bestMove.has_value());
+    QCOMPARE(UciParser::toUciMove(r1.bestMove->from, r1.bestMove->to,
+                                  r1.bestMove->promotion),
+             UciParser::toUciMove(r2.bestMove->from, r2.bestMove->to,
+                                  r2.bestMove->promotion));
+
+    Nnue::unloadActiveNetwork();
+    QVERIFY(Nnue::activeNetwork() == nullptr);
 }
 
 void NnueTest::testLoadAndEvaluateReferencePositions() {

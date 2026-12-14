@@ -163,6 +163,28 @@ public:
         generation_.fetch_add(1, std::memory_order_relaxed);
     }
 
+    class ScopedSearch {
+    public:
+        ScopedSearch() = default;
+        ScopedSearch(const ScopedSearch &) = delete;
+        ScopedSearch &operator=(const ScopedSearch &) = delete;
+        ~ScopedSearch() {
+            if (table_ != nullptr) {
+                table_->releaseSearch();
+            }
+        }
+
+        void acquire(TranspositionTable &table, int depth,
+                     TtBucket *&outBuckets, quint64 &outMask,
+                     uint8_t &outGeneration) {
+            table.snapshotForSearch(depth, outBuckets, outMask, outGeneration);
+            table_ = &table;
+        }
+
+    private:
+        TranspositionTable *table_ = nullptr;
+    };
+
     void ensureForDepth(int depth) {
         const std::size_t desiredBuckets = desiredBucketCount(depth);
         std::lock_guard<std::mutex> lock(mutex_);
@@ -170,9 +192,7 @@ public:
             return;
         }
         auto newBuckets = std::make_unique<TtBucket[]>(desiredBuckets);
-        if (buckets_ != nullptr) {
-            retired_.push_back(std::move(buckets_));
-        }
+        retireCurrentLocked();
         buckets_ = std::move(newBuckets);
         bucketCount_ = desiredBuckets;
         bucketMask_ = static_cast<quint64>(desiredBuckets - 1);
@@ -182,11 +202,10 @@ public:
                            uint8_t &outGeneration) {
         const std::size_t desiredBuckets = desiredBucketCount(depth);
         std::lock_guard<std::mutex> lock(mutex_);
+        activeSearches_.fetch_add(1, std::memory_order_acq_rel);
         if (buckets_ == nullptr || bucketCount_ < desiredBuckets) {
             auto newBuckets = std::make_unique<TtBucket[]>(desiredBuckets);
-            if (buckets_ != nullptr) {
-                retired_.push_back(std::move(buckets_));
-            }
+            retireCurrentLocked();
             buckets_ = std::move(newBuckets);
             bucketCount_ = desiredBuckets;
             bucketMask_ = static_cast<quint64>(desiredBuckets - 1);
@@ -197,11 +216,27 @@ public:
         outGeneration = generation_.load(std::memory_order_relaxed);
     }
 
+    void releaseSearch() {
+        if (activeSearches_.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
+            hasRetired_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (activeSearches_.load(std::memory_order_acquire) == 0) {
+                retired_.clear();
+                hasRetired_.store(false, std::memory_order_release);
+            }
+        }
+    }
+
     void clear() {
         std::lock_guard<std::mutex> lock(mutex_);
         if (buckets_ != nullptr && bucketCount_ > 0) {
             std::memset(static_cast<void *>(buckets_.get()), 0,
                         bucketCount_ * sizeof(TtBucket));
+        }
+        if (activeSearches_.load(std::memory_order_acquire) == 0 &&
+            !retired_.empty()) {
+            retired_.clear();
+            hasRetired_.store(false, std::memory_order_release);
         }
         generation_.store(0, std::memory_order_relaxed);
     }
@@ -210,15 +245,29 @@ public:
         const int clamped = std::clamp(megabytes, 4, 256);
         g_ttMegabytes.store(clamped, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(mutex_);
-        if (buckets_ != nullptr) {
-            retired_.push_back(std::move(buckets_));
-            bucketCount_ = 0;
-            bucketMask_ = 0;
-        }
+        retireCurrentLocked();
+        bucketCount_ = 0;
+        bucketMask_ = 0;
     }
 
 private:
     TranspositionTable() = default;
+
+    void retireCurrentLocked() {
+        if (buckets_ == nullptr) {
+            return;
+        }
+        if (activeSearches_.load(std::memory_order_acquire) == 0) {
+            buckets_.reset();
+            if (!retired_.empty()) {
+                retired_.clear();
+                hasRetired_.store(false, std::memory_order_release);
+            }
+            return;
+        }
+        retired_.push_back(std::move(buckets_));
+        hasRetired_.store(true, std::memory_order_release);
+    }
 
     static std::size_t desiredBucketCount(int depth) {
         if (depth <= 5) {
@@ -245,6 +294,8 @@ private:
     std::size_t bucketCount_ = 0;
     quint64 bucketMask_ = 0;
     std::atomic<uint8_t> generation_{0};
+    std::atomic<int> activeSearches_{0};
+    std::atomic<bool> hasRetired_{false};
 };
 
 // ---------------------------------------------------------------------------
@@ -272,6 +323,8 @@ const std::array<std::array<int, 64>, 64> LmrTable = buildLmrTable();
 struct NnuePlyStack {
     std::array<Nnue::Accumulator, MaxSearchPly + 4> acc{};
     std::array<Nnue::DirtyUpdate, MaxSearchPly + 4> dirty{};
+    std::array<int, MaxSearchPly + 4> slot{};
+    std::array<int, MaxSearchPly + 4> parentSlot{};
 };
 
 struct WorkerMemory {
@@ -283,16 +336,32 @@ struct WorkerMemory {
     int16_t contHist[2][7][64][7][64]{};
     uint64_t seenEpoch = 0;
 
-    void prepareForSearch(int targetDepth, uint64_t epoch) {
+    void prepareForSearch(int /*targetDepth*/, uint64_t epoch) {
         if (seenEpoch != epoch) {
             std::memset(contHist, 0, sizeof(contHist));
+            std::memset(mainHistory, 0, sizeof(mainHistory));
+            std::memset(captureHistory, 0, sizeof(captureHistory));
+            std::memset(counterMoves, 0, sizeof(counterMoves));
             seenEpoch = epoch;
-        } else if (targetDepth >= 5) {
-            std::memset(contHist, 0, sizeof(contHist));
+            return;
         }
-        std::memset(mainHistory, 0, sizeof(mainHistory));
-        std::memset(captureHistory, 0, sizeof(captureHistory));
-        std::memset(counterMoves, 0, sizeof(counterMoves));
+        // Age lightweight histories instead of wiping ~800 KB of continuation
+        // history between consecutive moves of the same game; contHist is
+        // gravity-damped and self-bounded.
+        for (int c = 0; c < 2; ++c) {
+            for (int f = 0; f < 64; ++f) {
+                for (int t = 0; t < 64; ++t) {
+                    mainHistory[c][f][t] /= 2;
+                }
+            }
+        }
+        for (int p = 0; p < 16; ++p) {
+            for (int t = 0; t < 64; ++t) {
+                for (int cap = 0; cap < 7; ++cap) {
+                    captureHistory[p][t][cap] /= 2;
+                }
+            }
+        }
     }
 };
 
@@ -306,7 +375,7 @@ struct SearchControl {
     std::atomic<bool> *limitReached = nullptr;
     std::chrono::steady_clock::time_point deadline{};
     bool hasDeadline = false;
-    std::atomic<int> sharedNodes{0};
+    alignas(64) std::atomic<int> sharedNodes{0};
 };
 
 struct SearchState {
@@ -473,6 +542,7 @@ void storeTable(SearchState &state, quint64 key, int depth, int score,
 
     int replaceIdx = 0;
     int minPriority = std::numeric_limits<int>::max();
+    bool foundEmptySlot = false;
 
     for (int i = 0; i < 4; ++i) {
         const quint64 storedData =
@@ -486,6 +556,7 @@ void storeTable(SearchState &state, quint64 key, int depth, int score,
 
         if (slotFlag == TtEmpty || isTorn) {
             replaceIdx = i;
+            foundEmptySlot = true;
             break;
         }
 
@@ -521,11 +592,18 @@ void storeTable(SearchState &state, quint64 key, int depth, int score,
         const int age = (static_cast<int>(state.ttGen) -
                          static_cast<int>(unpackGeneration(storedData))) &
                         31;
-        const int priority = unpackDepth(storedData) - 4 * age;
+        const int priority = unpackDepth(storedData) - 4 * age +
+                             (unpackTtPv(storedData) ? 2 : 0) +
+                             (slotFlag == TtExact ? 1 : 0);
         if (priority < minPriority) {
             minPriority = priority;
             replaceIdx = i;
         }
+    }
+
+    // Never evict a valid searched entry just to cache a bare static eval.
+    if (depth <= TtEvalOnlyDepth && !foundEmptySlot) {
+        return;
     }
 
     const quint64 newData =
@@ -543,39 +621,42 @@ void ensureAccumulatorReady(const FastBoard &pos, SearchState &state, int ply) {
         return;
     }
     NnuePlyStack &stack = state.mem->nnueStack;
+    const int target = stack.slot[ply];
     for (int persp = 0; persp < 2; ++persp) {
-        if (stack.acc[ply].valid[persp]) {
+        if (stack.acc[target].valid[persp]) {
             continue;
         }
-        int p = ply;
-        while (p > 0) {
-            if (stack.dirty[p].kingMoved[persp]) {
-                state.nnue->refreshPerspectiveWithCache(
-                    pos, persp, stack.acc[ply], state.mem->finnyTable);
+        int chain[MaxSearchPly + 4];
+        int chainLen = 0;
+        int cur = target;
+        bool needsRefresh = false;
+        while (cur > 0) {
+            if (stack.dirty[cur].kingMoved[persp]) {
+                needsRefresh = true;
                 break;
             }
-            if (stack.acc[p - 1].valid[persp]) {
+            chain[chainLen++] = cur;
+            const int prev = stack.parentSlot[cur];
+            if (prev < 0) {
+                needsRefresh = true;
+                break;
+            }
+            if (stack.acc[prev].valid[persp]) {
                 const int kingSq = pos.kingSq[persp];
-                for (int k = p; k <= ply; ++k) {
-                    const Nnue::DirtyUpdate &u = stack.dirty[k];
-                    if (u.removedCount == 0 && u.addedCount == 0) {
-                        std::memcpy(stack.acc[k].values[persp].data(),
-                                    stack.acc[k - 1].values[persp].data(),
-                                    sizeof(std::int16_t) * Nnue::L1);
-                        stack.acc[k].psqt[persp] = stack.acc[k - 1].psqt[persp];
-                        stack.acc[k].valid[persp] = true;
-                    } else {
-                        state.nnue->updatePerspective(
-                            kingSq, persp, stack.acc[k - 1], u, stack.acc[k]);
-                    }
+                for (int i = chainLen - 1; i >= 0; --i) {
+                    const int dstSlot = chain[i];
+                    const int srcSlot = stack.parentSlot[dstSlot];
+                    state.nnue->updatePerspective(
+                        kingSq, persp, stack.acc[srcSlot],
+                        stack.dirty[dstSlot], stack.acc[dstSlot]);
                 }
                 break;
             }
-            --p;
+            cur = prev;
         }
-        if (p == 0 && !stack.acc[ply].valid[persp]) {
+        if (needsRefresh || !stack.acc[target].valid[persp]) {
             state.nnue->refreshPerspectiveWithCache(
-                pos, persp, stack.acc[ply], state.mem->finnyTable);
+                pos, persp, stack.acc[target], state.mem->finnyTable);
         }
     }
 }
@@ -585,10 +666,11 @@ int leafScore(const FastBoard &pos, bool inCheck, SearchState &state, int ply) {
     int white = 0;
     if (state.nnue != nullptr && state.mem != nullptr && ply <= MaxSearchPly) {
         ensureAccumulatorReady(pos, state, ply);
-        if (state.mem->nnueStack.acc[ply].valid[0] &&
-            state.mem->nnueStack.acc[ply].valid[1]) {
+        const int accSlot = state.mem->nnueStack.slot[ply];
+        if (state.mem->nnueStack.acc[accSlot].valid[0] &&
+            state.mem->nnueStack.acc[accSlot].valid[1]) {
             white = state.nnue->evaluateFromAccumulator(
-                pos, state.mem->nnueStack.acc[ply]);
+                pos, state.mem->nnueStack.acc[accSlot]);
         } else {
             white = evaluateBoard(pos, inCheck, nullptr);
         }
@@ -603,8 +685,12 @@ inline void pushLazyNnueMove(FastMove move, const FastUndo &undo,
                              SearchState &state) {
     if (state.nnue != nullptr && state.mem != nullptr &&
         parentPly + 1 <= MaxSearchPly) {
-        state.mem->nnueStack.acc[parentPly + 1].valid = {false, false};
-        state.mem->nnueStack.dirty[parentPly + 1] =
+        NnuePlyStack &stack = state.mem->nnueStack;
+        const int childSlot = parentPly + 1;
+        stack.slot[childSlot] = childSlot;
+        stack.parentSlot[childSlot] = stack.slot[parentPly];
+        stack.acc[childSlot].valid = {false, false};
+        stack.dirty[childSlot] =
             Nnue::buildDirtyUpdate(move, undo, movingColor);
     }
 }
@@ -612,8 +698,8 @@ inline void pushLazyNnueMove(FastMove move, const FastUndo &undo,
 inline void pushLazyNnueNullMove(int parentPly, SearchState &state) {
     if (state.nnue != nullptr && state.mem != nullptr &&
         parentPly + 1 <= MaxSearchPly) {
-        state.mem->nnueStack.acc[parentPly + 1].valid = {false, false};
-        state.mem->nnueStack.dirty[parentPly + 1] = Nnue::DirtyUpdate{};
+        NnuePlyStack &stack = state.mem->nnueStack;
+        stack.slot[parentPly + 1] = stack.slot[parentPly];
     }
 }
 
@@ -1038,10 +1124,6 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
             rawStaticEval = ttStaticEval;
         } else {
             rawStaticEval = leafScore(pos, false, state, ply);
-            if (useTable && hitFlag == TtEmpty && !state.stopped) {
-                storeTable(state, key, TtEvalOnlyDepth, 0, rawStaticEval,
-                           TtUpper, ttPv, NoFastMove);
-            }
         }
         int standPat = rawStaticEval;
         if (hitFlag == TtExact ||
@@ -1668,6 +1750,8 @@ void initSearchState(SearchState &state, const FastBoard &rootBoard,
     state.repKeys[state.rootKeyIndex] = rootBoard.repetitionHash();
 
     if (nnue != nullptr) {
+        state.mem->nnueStack.slot[0] = 0;
+        state.mem->nnueStack.parentSlot[0] = -1;
         nnue->refreshPerspectiveWithCache(rootBoard, White,
                                           state.mem->nnueStack.acc[0],
                                           state.mem->finnyTable);
@@ -2006,9 +2090,10 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
     TtBucket *table = nullptr;
     quint64 tableMask = 0;
     uint8_t ttGen = 0;
+    TranspositionTable::ScopedSearch ttGuard;
     if (depth >= 2) {
-        TranspositionTable::instance().snapshotForSearch(
-            depth, table, tableMask, ttGen);
+        ttGuard.acquire(TranspositionTable::instance(), depth, table,
+                        tableMask, ttGen);
     }
 
     std::atomic<bool> limitReached{false};
@@ -2054,8 +2139,8 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
             : std::min(threadBudget, std::min(moveCount, 16));
 
     // Launch Lazy SMP helper threads if running multi-threaded.
-    std::atomic<bool> smpStop{false};
-    std::atomic<qint64> helperNodes{0};
+    alignas(64) std::atomic<bool> smpStop{false};
+    alignas(64) std::atomic<qint64> helperNodes{0};
     SearchControl smpControl;
     SearchControl *helperControl = control;
     if (workers > 1) {
@@ -2489,9 +2574,12 @@ std::vector<HeuristicEval::ScoredRootMove> HeuristicEval::scoreRootMoves(
     const uint64_t clearEpoch =
         g_cacheClearEpoch.load(std::memory_order_relaxed);
 
-    TranspositionTable &shared = TranspositionTable::instance();
-    shared.ensureForDepth(depth);
-    shared.newSearch();
+    TtBucket *table = nullptr;
+    quint64 tableMask = 0;
+    uint8_t ttGen = 0;
+    TranspositionTable::ScopedSearch ttGuard;
+    ttGuard.acquire(TranspositionTable::instance(), depth, table, tableMask,
+                    ttGen);
 
     std::atomic<bool> limitReached{false};
     SearchControl controlStorage;
@@ -2510,9 +2598,8 @@ std::vector<HeuristicEval::ScoredRootMove> HeuristicEval::scoreRootMoves(
     }
 
     SearchState state;
-    initSearchState(state, rootBoard, preRootKeys, depth, shared.buckets(),
-                    shared.bucketMask(), shared.generation(), control,
-                    activeNnue.get(), clearEpoch);
+    initSearchState(state, rootBoard, preRootKeys, depth, table, tableMask,
+                    ttGen, control, activeNnue.get(), clearEpoch);
 
     for (int i = 0; i < pseudoCount; ++i) {
         const FastMove move = pseudoMoves[i];

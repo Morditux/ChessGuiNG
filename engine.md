@@ -37,26 +37,24 @@ Pour chaque lot :
 
 *Objectif : éliminer les gaspillages mémoire évidents sans changer le comportement logique de la recherche.*
 
-- [ ] **Supprimer la copie de 6 Ko sur Null-Move dans `ensureAccumulatorReady()`** (`heuristicsearch.cpp`) :
-  - *Actuel* : pour `removedCount == 0 && addedCount == 0`, `std::memcpy` copie `1536 × 2` octets × 2 perspectives = 6 Ko.
-  - *Cible* : référencer directement l'accumulateur parent par index (ex. `accIndex[ply]` dans `NnuePlyStack`) ou pointer vers l'ancêtre valide sans recopier les tampons.
-- [ ] **Vieillir l'historique au lieu de zéroter ~800 Ko par worker à chaque recherche** (`heuristicsearch.cpp`, `WorkerMemory::prepareForSearch`) :
-  - *Actuel* : `std::memset(contHist, 0, sizeof(contHist))` (~802 Ko) + `mainHistory` + `captureHistory` + `counterMoves` à chaque appel dès `targetDepth >= 5` (pénalise fortement `CurveWorker`, l'audit de partie et les coups successifs).
-  - *Cible* : ne zéroter complètement que sur changement de `seenEpoch` (`ucinewgame` / `clearCaches`) ; entre deux recherches normales, diviser par 2 ou 4 (`entry >>= 1` ou `>>= 2`), ou garder `contHist` vieillie.
-- [ ] **Corriger la rétention mémoire de `TranspositionTable::retired_`** (`heuristicsearch.cpp`) :
-  - *Actuel* : chaque redimensionnement (`Hash` UCI) empile les anciens buffers TT dans `retired_` sans jamais les libérer.
-  - *Cible* : suivre le nombre de recherches actives via un compteur atomique (`activeSearches_`) avec garde RAII et vider `retired_` dès que `activeSearches_ == 0`.
-- [ ] **Éviter la pollution TT par `TtEvalOnlyDepth` en quiescence** (`heuristicsearch.cpp`, `quiescence()`) :
-  - *Actuel* : un miss TT en quiescence écrit une entrée `TtEvalOnlyDepth` qui peut évincer une entrée plus profonde du bucket.
-  - *Cible* : ne pas stocker d'entrée `TtEvalOnlyDepth` en quiescence (ou uniquement si le bucket possède un slot vide/torn).
-- [ ] **Privilégier `ttPv` et `TtExact` dans la politique de remplacement TT** (`heuristicsearch.cpp`, `storeTable()`) :
-  - Ajouter un bonus de priorité pour `ttPv` et `TtExact` dans `priority = depth - 4 * age`.
-- [ ] **Éliminer le *false sharing* dans `SearchControl` / Lazy SMP** (`heuristicsearch.cpp`) :
-  - Aligner `sharedNodes`, `helperNodes` et `smpStop` sur `alignas(64)`.
+- [x] **Supprimer la copie de 6 Ko sur Null-Move dans `ensureAccumulatorReady()`** (`heuristicsearch.cpp`) :
+  - Indirection par `slot[ply]` / `parentSlot[slot]` dans `NnuePlyStack` : `pushLazyNnueNullMove` alias directement le slot parent sans aucun `memcpy`, et `ensureAccumulatorReady` remonte la chaîne `parentSlot` jusqu'à l'ancêtre valide (couvert en CI/offline par `NnueTest::testSyntheticNetworkLazySearchAndNullMove`).
+- [x] **Vieillir l'historique au lieu de zéroter ~800 Ko par worker à chaque recherche** (`heuristicsearch.cpp`, `WorkerMemory::prepareForSearch`) :
+  - Remise à zéro complète uniquement sur changement de `seenEpoch` (`clearCaches()` / `ucinewgame`) ; entre deux coups d'une même partie, `mainHistory` et `captureHistory` sont divisés par 2, `counterMoves` est conservé et `contHist` (auto-amortie par gravité) n'est plus réécrite.
+- [x] **Corriger la rétention mémoire de `TranspositionTable::retired_`** (`heuristicsearch.cpp`) :
+  - Garde RAII `TranspositionTable::ScopedSearch` avec compteur atomique `activeSearches_` + `hasRetired_` utilisée par `HeuristicEval::search()` et `scoreRootMoves()` ; libération immédiate si aucune recherche active ou dès la fin de la dernière recherche (vérifié : RSS redescend 142,4 Mo → 78,4 Mo → 46,4 Mo après redimensionnements successifs de `Hash`).
+- [x] **Éviter la pollution TT par `TtEvalOnlyDepth` en quiescence** (`heuristicsearch.cpp`, `quiescence()` et `storeTable()`) :
+  - Suppression de l'écriture `TtEvalOnlyDepth` en quiescence et garde dans `storeTable()` interdisant à une entrée `TtEvalOnlyDepth` d'évincer une entrée recherchée existante.
+- [x] **Privilégier `ttPv` et `TtExact` dans la politique de remplacement TT** (`heuristicsearch.cpp`, `storeTable()`) :
+  - `priority = depth - 4 * age + (ttPv ? 2 : 0) + (slotFlag == TtExact ? 1 : 0)`.
+- [x] **Éliminer le *false sharing* dans `SearchControl` / Lazy SMP** (`heuristicsearch.cpp`) :
+  - `alignas(64)` sur `SearchControl::sharedNodes`, `smpStop` et `helperNodes`.
 
-**Critères d'acceptation** :
-- Gain mesurable en NPS sur `bench` et accélération visible de l'audit de partie.
-- Aucune régression des tests unitaires ; mémoire stable après changements répétés de `Hash`.
+**Résultats mesurés (Classical Release + LTO vs baseline Lot 0)** :
+- `depth 8, 1T` : **823 361 nœuds** (signature identique `5d6a853a2b9cfae7`) · ~1,08–1,09 Mnps (médiane ~1,12 Mnps).
+- `depth 10, 1T` : **2 832 525 nœuds** (signature identique `61f7ef6d8ffb688a`) · **2 634 ms** vs 2 693 ms (**+2,2 % NPS**, 1,075 Mnps vs 1,052 Mnps).
+- `depth 10, 4T` : **1 388 ms** vs 1 502 ms (**-7,6 % temps**, **+3,1 % NPS** à 4,35 Mnps vs 4,22 Mnps, et -4,7 % de nœuds redondants SMP).
+- 8 coups consécutifs à chaud (`depth 8`, sans `clearCaches`) : **127,2 ms** au total ; RSS mémoire strictement bornée après `Hash` 64 → 128 → 64 → 128 → 32 Mo.
 
 ---
 
@@ -200,7 +198,7 @@ Pour chaque lot :
 | Lot | Statut | Gain mesuré (NPS / Elo) | Commit / Notes |
 | --- | --- | --- | --- |
 | Lot 0 — Bench & Métrologie | Fait | Baseline : 823 361 nœuds @ d8 1T (~1,08 Mnps, sig `5d6a853a2b9cfae7`) ; 2 832 525 @ d10 1T (~1,05 Mnps) ; 4,22 Mnps @ d10 4T | `tools/benchpositions.h`, `tools/evalprobe.cpp`, `tools/chessgui_uci.cpp` |
-| Lot 1 — Quick Wins Mémoire & TT | À faire | — | — |
+| Lot 1 — Quick Wins Mémoire & TT | Fait | d10 1T : +2,2 % NPS (1,075 Mnps) ; d10 4T : -7,6 % temps (4,35 Mnps) ; fuite `retired_` éliminée ; 0 copie NNUE sur null-move | `heuristicsearch.cpp`, `tests/nnue_test.cpp` |
 | Lot 2 — FastBoard, MovePicker & SEE | À faire | — | — |
 | Lot 3 — NNUE, Finales & SIMD | À faire | — | — |
 | Lot 4 — Recherche Palier Elo 1 | À faire | — | — |
