@@ -349,7 +349,7 @@ public:
         // Deepest iteration the search completed.
         int depth = 0;
         // Nodes visited by this call, main search and quiescence.
-        int nodes = 0;
+        qint64 nodes = 0;
         // True when a limit stopped the search before it reached `depth`.
         bool aborted = false;
     };

@@ -16,6 +16,9 @@
 #include <optional>
 #include <thread>
 #include <vector>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define CHESSGUI_PREFETCH(addr) __builtin_prefetch(addr)
@@ -137,6 +140,45 @@ inline uint8_t unpackGeneration(quint64 data) {
     return static_cast<uint8_t>((data >> 59) & 0x1Fu);
 }
 
+constexpr std::size_t HugePageThreshold = 2u * 1024u * 1024u;
+
+struct TtArrayDeleter {
+    bool usedPosixMemalign = false;
+    void operator()(TtBucket *ptr) const noexcept {
+        if (ptr == nullptr) {
+            return;
+        }
+#if defined(__linux__)
+        if (usedPosixMemalign) {
+            std::free(ptr);
+            return;
+        }
+#endif
+        delete[] ptr;
+    }
+};
+
+using TtBucketPtr = std::unique_ptr<TtBucket[], TtArrayDeleter>;
+
+TtBucketPtr allocateTtBuckets(std::size_t count) {
+    const std::size_t bytes = count * sizeof(TtBucket);
+#if defined(__linux__)
+    if (bytes >= HugePageThreshold) {
+        void *raw = nullptr;
+        if (::posix_memalign(&raw, HugePageThreshold, bytes) == 0 &&
+            raw != nullptr) {
+#ifdef MADV_HUGEPAGE
+            ::madvise(raw, bytes, MADV_HUGEPAGE);
+#endif
+            std::memset(raw, 0, bytes);
+            return TtBucketPtr(static_cast<TtBucket *>(raw),
+                               TtArrayDeleter{true});
+        }
+    }
+#endif
+    return TtBucketPtr(new TtBucket[count](), TtArrayDeleter{false});
+}
+
 std::atomic<int> g_ttMegabytes{32};
 std::atomic<uint64_t> g_cacheClearEpoch{1};
 
@@ -191,7 +233,7 @@ public:
         if (buckets_ != nullptr && bucketCount_ >= desiredBuckets) {
             return;
         }
-        auto newBuckets = std::make_unique<TtBucket[]>(desiredBuckets);
+        auto newBuckets = allocateTtBuckets(desiredBuckets);
         retireCurrentLocked();
         buckets_ = std::move(newBuckets);
         bucketCount_ = desiredBuckets;
@@ -204,7 +246,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         activeSearches_.fetch_add(1, std::memory_order_acq_rel);
         if (buckets_ == nullptr || bucketCount_ < desiredBuckets) {
-            auto newBuckets = std::make_unique<TtBucket[]>(desiredBuckets);
+            auto newBuckets = allocateTtBuckets(desiredBuckets);
             retireCurrentLocked();
             buckets_ = std::move(newBuckets);
             bucketCount_ = desiredBuckets;
@@ -289,8 +331,8 @@ private:
     }
 
     std::mutex mutex_;
-    std::unique_ptr<TtBucket[]> buckets_;
-    std::vector<std::unique_ptr<TtBucket[]>> retired_;
+    TtBucketPtr buckets_;
+    std::vector<TtBucketPtr> retired_;
     std::size_t bucketCount_ = 0;
     quint64 bucketMask_ = 0;
     std::atomic<uint8_t> generation_{0};
@@ -375,7 +417,8 @@ struct SearchControl {
     std::atomic<bool> *limitReached = nullptr;
     std::chrono::steady_clock::time_point deadline{};
     bool hasDeadline = false;
-    alignas(64) std::atomic<int> sharedNodes{0};
+    bool multiThreaded = false;
+    alignas(64) std::atomic<qint64> sharedNodes{0};
 };
 
 struct SearchState {
@@ -389,8 +432,9 @@ struct SearchState {
     uint8_t ttGen = 0;
     const SearchControl *control = nullptr;
     const Nnue::Network *nnue = nullptr;
-    int nodes = 0;
-    int uncreditedNodes = 0;
+    qint64 nodes = 0;
+    qint64 uncreditedNodes = 0;
+    qint64 lastTotalNodes = 0;
     int rootDepth = 0;
     int seldepth = 0;
     bool stopped = false;
@@ -402,11 +446,12 @@ struct SearchState {
 
     void clearPerSearch() {
         std::memset(killers, 0, sizeof(killers));
-        std::memset(staticEvals, 0, sizeof(staticEvals));
+        std::fill(std::begin(staticEvals), std::end(staticEvals), TtNoEval);
         std::memset(prevMovedByte, 0, sizeof(prevMovedByte));
         std::memset(prevToSq, -1, sizeof(prevToSq));
         nodes = 0;
         uncreditedNodes = 0;
+        lastTotalNodes = 0;
         seldepth = 0;
         stopped = false;
         nullMove = false;
@@ -439,18 +484,32 @@ bool limitsReached(SearchState &state) {
         state.nodes == 1 || (state.nodes % LimitsPollInterval) == 0;
 
     if (limits != nullptr && limits->maxNodes > 0) {
-        if (state.uncreditedNodes >= 256 || state.nodes == 1) {
-            const int total =
-                control->sharedNodes.fetch_add(state.uncreditedNodes,
-                                               std::memory_order_relaxed) +
-                state.uncreditedNodes;
-            state.uncreditedNodes = 0;
-            if (total >= limits->maxNodes) {
+        if (!control->multiThreaded) {
+            if (state.nodes >= limits->maxNodes) {
                 state.stopped = true;
                 if (control->limitReached != nullptr) {
                     control->limitReached->store(true, std::memory_order_relaxed);
                 }
                 return true;
+            }
+        } else {
+            const qint64 syncStride =
+                (state.lastTotalNodes + 16384 < limits->maxNodes) ? 4096 : 256;
+            if (state.uncreditedNodes >= syncStride || state.nodes == 1) {
+                const qint64 total =
+                    control->sharedNodes.fetch_add(state.uncreditedNodes,
+                                                   std::memory_order_relaxed) +
+                    state.uncreditedNodes;
+                state.uncreditedNodes = 0;
+                state.lastTotalNodes = total;
+                if (total >= limits->maxNodes) {
+                    state.stopped = true;
+                    if (control->limitReached != nullptr) {
+                        control->limitReached->store(true,
+                                                     std::memory_order_relaxed);
+                    }
+                    return true;
+                }
             }
         }
     }
@@ -1435,7 +1494,11 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
     }
 
     if (depth <= 0 || ply >= MaxSearchPly) {
-        return inCheck ? leafScore(pos, true, state, ply) : best;
+        if (!inCheck) {
+            return best;
+        }
+        return pos.hasAnyLegalMove() ? leafScore(pos, true, state, ply)
+                                     : (-MateScore + ply);
     }
 
     const int alphaOriginal = alpha;
@@ -1551,7 +1614,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
     int eval = 0;
     bool improving = false;
     if (inCheck) {
-        state.staticEvals[ply] = 0;
+        state.staticEvals[ply] = TtNoEval;
     } else {
         if (ttStaticEval != TtNoEval) {
             rawStaticEval = ttStaticEval;
@@ -1569,7 +1632,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
             (hitFlag == TtUpper && hitValue < eval)) {
             eval = hitValue;
         }
-        if (ply >= 2 && state.staticEvals[ply - 2] != 0) {
+        if (ply >= 2 && state.staticEvals[ply - 2] != TtNoEval) {
             improving = rawStaticEval > state.staticEvals[ply - 2];
         }
     }
@@ -1669,35 +1732,33 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         const uint8_t movedByte = pos.board[from];
         const FastPiece movedPt = pieceByteType(movedByte);
 
-        const bool moveGivesCheck =
-            (movesSearched >= 1 && !pvNode && !inCheck &&
-             best > -MateThreshold && std::abs(alpha) < MateThreshold &&
-             depth <= 3)
-                ? pos.givesCheck(move)
-                : false;
+        bool checkedGivesCheck = false;
+        bool moveGivesCheck = false;
+        auto ensureGivesCheck = [&]() {
+            if (!checkedGivesCheck) {
+                moveGivesCheck = pos.givesCheck(move);
+                checkedGivesCheck = true;
+            }
+            return moveGivesCheck;
+        };
 
         if (movesSearched >= 1 && !pvNode && !inCheck &&
             best > -MateThreshold && std::abs(alpha) < MateThreshold &&
-            !moveGivesCheck) {
+            depth <= 3) {
             if (!tactical) {
-                // Late Move Pruning (LMP).
-                if (depth <= 3) {
-                    const int lmpLimit =
-                        (3 + depth * depth) / (improving ? 1 : 2);
-                    if (quietsSearched >= lmpLimit) {
-                        continue;
-                    }
-                    // Multi-depth Futility Pruning.
-                    const int futMargin = 120 + 100 * depth;
-                    if (eval + futMargin <= alpha) {
-                        continue;
-                    }
-                }
-            } else if (losing && depth <= 3) {
-                // SEE pruning of losing captures at shallow depths.
-                if (!seeGe(pos, move, -80 * depth * depth)) {
+                // Late Move Pruning (LMP) and multi-depth Futility Pruning.
+                // Check the cheap arithmetic guards before calling givesCheck().
+                const int lmpLimit =
+                    (3 + depth * depth) / (improving ? 1 : 2);
+                const int futMargin = 120 + 100 * depth;
+                if ((quietsSearched >= lmpLimit || eval + futMargin <= alpha) &&
+                    !ensureGivesCheck()) {
                     continue;
                 }
+            } else if (losing && !seeGe(pos, move, -80 * depth * depth) &&
+                       !ensureGivesCheck()) {
+                // SEE pruning of losing captures at shallow depths.
+                continue;
             }
         }
 
@@ -1722,7 +1783,9 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         state.prevMovedByte[ply] = movedByte;
         state.prevToSq[ply] = static_cast<int8_t>(to);
 
-        const Bitboard childCheckers = pos.computeCheckers();
+        const Bitboard childCheckers =
+            (checkedGivesCheck && !moveGivesCheck) ? Bitboard{0}
+                                                   : pos.computeCheckers();
         const bool givesCheck = childCheckers != 0;
 
         int extension = 0;
@@ -2442,6 +2505,7 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                                 ? &limits
                                 : nullptr;
         smpControl.limitReached = &smpStop;
+        smpControl.multiThreaded = true;
         smpControl.hasDeadline = control != nullptr && control->hasDeadline;
         if (control != nullptr) {
             smpControl.deadline = control->deadline;
@@ -2757,7 +2821,7 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                             clearEpoch);
 
             int hBest = 0;
-            int prevReportedNodes = 0;
+            qint64 prevReportedNodes = 0;
             const int startIter = 1 + (workerId & 1);
             for (int iter = startIter; iter <= depth; ++iter) {
                 if (smpStop.load(std::memory_order_relaxed)) {
@@ -2793,22 +2857,20 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                         }
                     }
                 }
-                const int deltaNodes = hState.nodes - prevReportedNodes;
+                const qint64 deltaNodes = hState.nodes - prevReportedNodes;
                 if (deltaNodes > 0) {
                     helperNodes.fetch_add(deltaNodes, std::memory_order_relaxed);
                     prevReportedNodes = hState.nodes;
                 }
             }
-            const int remainingNodes = hState.nodes - prevReportedNodes;
+            const qint64 remainingNodes = hState.nodes - prevReportedNodes;
             if (remainingNodes > 0) {
                 helperNodes.fetch_add(remainingNodes, std::memory_order_relaxed);
             }
         });
     }
     if (ranInPool) {
-        result.nodes += static_cast<int>(
-            std::min<qint64>(helperNodes.load(std::memory_order_relaxed),
-                             std::numeric_limits<int>::max() - result.nodes));
+        result.nodes += helperNodes.load(std::memory_order_relaxed);
     } else {
         const auto [b, m] = runMainSearch(false);
         finalBest = b;
@@ -2865,7 +2927,8 @@ std::vector<HeuristicEval::ScoredRootMove> HeuristicEval::scoreRootMoves(
 
     const std::vector<quint64> preRootKeys = collectPreRootRepetitionKeys(rules);
     const std::shared_ptr<const Nnue::Network> activeNnue =
-        Nnue::activeNetwork();
+        limits.useNnue ? Nnue::activeNetwork()
+                       : std::shared_ptr<const Nnue::Network>{};
     const uint64_t clearEpoch =
         g_cacheClearEpoch.load(std::memory_order_relaxed);
 

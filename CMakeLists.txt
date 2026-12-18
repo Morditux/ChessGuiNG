@@ -196,6 +196,14 @@ set_source_files_properties("${opening_book}" PROPERTIES
 option(CHESSGUI_USE_PEXT
         "Use BMI2 PEXT instructions for sliding attack lookups" OFF)
 
+# Optional CPU architecture tuning for chesscore:
+#   portable  (default) - safe for distribution across CPUs
+#   x86-64-v3           - enables popcnt, bmi, bmi2, avx2, fma (Haswell+ / Zen 3+)
+#   native              - optimizes for the build host CPU (-march=native)
+set(CHESSGUI_CPU_ARCH "portable" CACHE STRING
+        "CPU architecture tuning for chesscore: portable, x86-64-v3, or native")
+set_property(CACHE CHESSGUI_CPU_ARCH PROPERTY STRINGS portable x86-64-v3 native)
+
 # chesscore: UI-independent game logic, Qt Core and Network.
 add_library(chesscore OBJECT
         appconfig.cpp
@@ -257,6 +265,28 @@ if (CHESSGUI_USE_PEXT)
     else()
         target_compile_options(chesscore PUBLIC -mbmi2)
     endif()
+endif()
+string(TOLOWER "${CHESSGUI_CPU_ARCH}" _chessgui_cpu_arch)
+if (_chessgui_cpu_arch STREQUAL "x86-64-v3")
+    if (MSVC)
+        if (CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X64|x86")
+            target_compile_options(chesscore PUBLIC /arch:AVX2)
+        endif()
+    elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X64")
+        target_compile_options(chesscore PUBLIC -march=x86-64-v3)
+    endif()
+elseif (_chessgui_cpu_arch STREQUAL "native")
+    if (MSVC)
+        if (CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X64|x86")
+            target_compile_options(chesscore PUBLIC /arch:AVX2)
+        endif()
+    else()
+        target_compile_options(chesscore PUBLIC -march=native)
+    endif()
+elseif (NOT _chessgui_cpu_arch STREQUAL "portable")
+    message(FATAL_ERROR
+            "Unsupported CHESSGUI_CPU_ARCH='${CHESSGUI_CPU_ARCH}'. "
+            "Expected one of: portable, x86-64-v3, native.")
 endif()
 
 # The opening book resource is embedded once here and is available to every

@@ -14,9 +14,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <new>
 #include <utility>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace Nnue {
 
@@ -49,13 +53,15 @@ public:
 
     AlignedBuffer(AlignedBuffer &&other) noexcept
         : data_(std::exchange(other.data_, nullptr)),
-          size_(std::exchange(other.size_, 0)) {}
+          size_(std::exchange(other.size_, 0)),
+          usedPosixMemalign_(std::exchange(other.usedPosixMemalign_, false)) {}
 
     AlignedBuffer &operator=(AlignedBuffer &&other) noexcept {
         if (this != &other) {
             clear();
             data_ = std::exchange(other.data_, nullptr);
             size_ = std::exchange(other.size_, 0);
+            usedPosixMemalign_ = std::exchange(other.usedPosixMemalign_, false);
         }
         return *this;
     }
@@ -65,16 +71,44 @@ public:
         if (count == 0) {
             return;
         }
-        void *mem = ::operator new(count * sizeof(T), std::align_val_t{Alignment});
+        const std::size_t bytes = count * sizeof(T);
+#if defined(__linux__)
+        constexpr std::size_t HugePageThreshold = 2u * 1024u * 1024u;
+        if (bytes >= HugePageThreshold) {
+            void *raw = nullptr;
+            if (::posix_memalign(&raw, HugePageThreshold, bytes) == 0 &&
+                raw != nullptr) {
+#ifdef MADV_HUGEPAGE
+                ::madvise(raw, bytes, MADV_HUGEPAGE);
+#endif
+                data_ = static_cast<T *>(raw);
+                size_ = count;
+                usedPosixMemalign_ = true;
+                return;
+            }
+        }
+#endif
+        void *mem = ::operator new(bytes, std::align_val_t{Alignment});
         data_ = static_cast<T *>(mem);
         size_ = count;
+        usedPosixMemalign_ = false;
     }
 
     void clear() noexcept {
         if (data_ != nullptr) {
+#if defined(__linux__)
+            if (usedPosixMemalign_) {
+                std::free(data_);
+                data_ = nullptr;
+                size_ = 0;
+                usedPosixMemalign_ = false;
+                return;
+            }
+#endif
             ::operator delete(data_, std::align_val_t{Alignment});
             data_ = nullptr;
             size_ = 0;
+            usedPosixMemalign_ = false;
         }
     }
 
@@ -86,6 +120,7 @@ public:
 private:
     T *data_ = nullptr;
     std::size_t size_ = 0;
+    bool usedPosixMemalign_ = false;
 };
 
 struct alignas(64) Accumulator {
@@ -230,11 +265,9 @@ public:
 private:
     struct LayerStack {
         alignas(64) std::array<std::int32_t, L2Padded> fc0Bias{};
-        alignas(64) std::array<std::int8_t, L2Padded * L1> fc0Weight{};
         // Column-packed [L1/4][L2Padded][4] for sparse 4-byte block matmul.
         alignas(64) std::array<std::int8_t, (L1 / 4) * L2Padded * 4> fc0WeightCol{};
         alignas(64) std::array<std::int32_t, L3> fc1Bias{};
-        alignas(64) std::array<std::int8_t, L3 * L2Input> fc1Weight{};
         // Column-packed [L2Input/4][L3][4] for SIMD matmul.
         alignas(64) std::array<std::int8_t, (L2Input / 4) * L3 * 4> fc1WeightCol{};
         std::int32_t fc2Bias = 0;

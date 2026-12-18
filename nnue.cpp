@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <vector>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #define NNUE_X86_64 1
@@ -2272,6 +2273,10 @@ bool Network::loadFromFile(const QString &filePath, QString *errorOut) {
         return false;
     }
 
+    // Reusable scratch buffers for row-major weights discarded after transposing.
+    std::vector<std::int8_t> fc0Raw(static_cast<std::size_t>(L2Padded) * L1);
+    std::vector<std::int8_t> fc1Raw(static_cast<std::size_t>(L3) * L2Input);
+
     for (int s = 0; s < LayerStacks; ++s) {
         std::uint32_t stackHash = 0;
         if (!reader.readU32(stackHash) || stackHash != ExpectedStackHash) {
@@ -2289,7 +2294,7 @@ bool Network::loadFromFile(const QString &filePath, QString *errorOut) {
                 return false;
             }
         }
-        if (!reader.readBytes(stack.fc0Weight.data(), stack.fc0Weight.size())) {
+        if (!reader.readBytes(fc0Raw.data(), fc0Raw.size())) {
             clear();
             return false;
         }
@@ -2299,7 +2304,7 @@ bool Network::loadFromFile(const QString &filePath, QString *errorOut) {
                 return false;
             }
         }
-        if (!reader.readBytes(stack.fc1Weight.data(), stack.fc1Weight.size())) {
+        if (!reader.readBytes(fc1Raw.data(), fc1Raw.size())) {
             clear();
             return false;
         }
@@ -2314,7 +2319,7 @@ bool Network::loadFromFile(const QString &filePath, QString *errorOut) {
             for (int n = 0; n < L2Padded; ++n) {
                 for (int r = 0; r < 4; ++r) {
                     stack.fc0WeightCol[(b * L2Padded + n) * 4 + r] =
-                        stack.fc0Weight[n * L1 + 4 * b + r];
+                        fc0Raw[static_cast<std::size_t>(n) * L1 + 4 * b + r];
                 }
             }
         }
@@ -2322,7 +2327,7 @@ bool Network::loadFromFile(const QString &filePath, QString *errorOut) {
             for (int n = 0; n < L3; ++n) {
                 for (int r = 0; r < 4; ++r) {
                     stack.fc1WeightCol[(b * L3 + n) * 4 + r] =
-                        stack.fc1Weight[n * L2Input + 4 * b + r];
+                        fc1Raw[static_cast<std::size_t>(n) * L2Input + 4 * b + r];
                 }
             }
         }

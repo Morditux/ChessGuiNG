@@ -139,7 +139,7 @@ int runBench(int depth, int threads, int hashMb, bool useNnue) {
         HeuristicEval::clearSearchCache();
         const auto res =
             HeuristicEval::search(rules, depth, DefaultQuiescenceDepth, limits);
-        totalNodes += static_cast<std::uint64_t>(std::max(0, res.nodes));
+        totalNodes += static_cast<std::uint64_t>(std::max<qint64>(0, res.nodes));
     }
     const double ms = std::chrono::duration<double, std::milli>(
                           Clock::now() - benchStart)

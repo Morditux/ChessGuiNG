@@ -204,8 +204,9 @@ int signatureCommand(int depth) {
         const auto result = HeuristicEval::search(rules, depth);
         const QString move =
             result.bestMove ? Rules::toUci(*result.bestMove) : QStringLiteral("-");
-        std::printf("%d %s %d %d | %s\n", result.centipawns,
-                    move.toLatin1().constData(), result.nodes,
+        std::printf("%d %s %lld %d | %s\n", result.centipawns,
+                    move.toLatin1().constData(),
+                    static_cast<long long>(result.nodes),
                     result.mateIn.value_or(0), fen.c_str());
     }
     return 0;
@@ -350,7 +351,7 @@ int benchCommand(const BenchOptions &opts) {
         const std::string moveStr =
             res.bestMove ? Rules::toUci(*res.bestMove).toStdString() : "-";
 
-        totalNodes += static_cast<std::uint64_t>(std::max(0, res.nodes));
+        totalNodes += static_cast<std::uint64_t>(std::max<qint64>(0, res.nodes));
         totalMs += ms;
         totalCompletedDepth += res.depth;
         ++validPositions;
@@ -362,8 +363,9 @@ int benchCommand(const BenchOptions &opts) {
         fnvMixString(signature, moveStr);
 
         if (opts.verbose) {
-            std::printf("%-20s %-12s %5d %10d %9.2f %10.0f %+7d  %s\n",
-                        pos.label, pos.category, res.depth, res.nodes, ms,
+            std::printf("%-20s %-12s %5d %10lld %9.2f %10.0f %+7d  %s\n",
+                        pos.label, pos.category, res.depth,
+                        static_cast<long long>(res.nodes), ms,
                         nps, res.centipawns, moveStr.c_str());
         }
     }
