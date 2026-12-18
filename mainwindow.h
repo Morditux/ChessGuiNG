@@ -91,6 +91,7 @@ public:
     [[nodiscard]] QAction *engineLineArrowsAction() const;
     [[nodiscard]] QAction *animateMovesAction() const;
     [[nodiscard]] QAction *editPositionAction() const;
+    [[nodiscard]] QAction *rotatePositionAction() const;
     [[nodiscard]] QActionGroup *boardThemeGroup() const;
     [[nodiscard]] QLabel *visionStatusLabel() const;
     [[nodiscard]] QAction *clearAnnotationsAction() const;
@@ -153,6 +154,7 @@ public slots:
     void setEngineLineArrowsEnabled(bool enabled);
     void setMoveAnimationsEnabled(bool enabled);
     void editPosition();
+    void rotatePosition180();
     void setWhiteToMove(bool whiteToMove);
     void stepBack();
     void stepForward();
@@ -314,6 +316,7 @@ private:
     QAction *engineLineArrowsAction_ = nullptr;
     QAction *animateMovesAction_ = nullptr;
     QAction *editPositionAction_ = nullptr;
+    QAction *rotatePositionAction_ = nullptr;
     QActionGroup *boardThemeGroup_ = nullptr;
     QAction *flipBoardAction_ = nullptr;
     QAction *toggleAnalysisAction_ = nullptr;

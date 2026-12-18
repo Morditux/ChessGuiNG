@@ -1599,6 +1599,10 @@ Imprécisions %3 — erreurs %4 — gaffes %5</translation>
         <translation>Position chargée ; aux %1 de jouer.</translation>
     </message>
     <message>
+        <source>Position rotated 180°.</source>
+        <translation>Position pivotée de 180°.</translation>
+    </message>
+    <message>
         <location filename="../gamecontroller.cpp" line="403"/>
         <location filename="../gamecontroller.cpp" line="2313"/>
         <source>White</source>
@@ -2777,6 +2781,14 @@ Imprécisions %3 — erreurs %4 — gaffes %5</translation>
         <source>Endgame reduced to %1%</source>
         <translation>Finale réduite à %1 %</translation>
     </message>
+    <message>
+        <source>Rotate position 180°</source>
+        <translation>Pivoter la position de 180°</translation>
+    </message>
+    <message>
+        <source>Rotate the board position 180° (swaps ranks 1–8 and files a–h)</source>
+        <translation>Pivoter la position de 180° (inverse les rangées 1–8 et colonnes a–h)</translation>
+    </message>
 </context>
 <context>
     <name>MoveListWidget</name>
@@ -3283,6 +3295,17 @@ Imprécisions %3 — erreurs %4 — gaffes %5</translation>
     <message>
         <source>No NNUE network found; falling back to classical evaluation.</source>
         <translation>Aucun réseau NNUE trouvé ; bascule sur l&apos;évaluation classique.</translation>
+    </message>
+</context>
+<context>
+    <name>PositionEditorDialog</name>
+    <message>
+        <source>Rotate 180°</source>
+        <translation>Pivoter 180°</translation>
+    </message>
+    <message>
+        <source>Rotate the position 180° (swaps ranks 1–8 and files a–h)</source>
+        <translation>Pivoter la position de 180° (inverse les rangées 1–8 et colonnes a–h)</translation>
     </message>
 </context>
 </TS>

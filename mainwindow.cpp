@@ -495,6 +495,10 @@ QAction *MainWindow::editPositionAction() const {
     return editPositionAction_;
 }
 
+QAction *MainWindow::rotatePositionAction() const {
+    return rotatePositionAction_;
+}
+
 QActionGroup *MainWindow::boardThemeGroup() const {
     return boardThemeGroup_;
 }
@@ -2146,6 +2150,11 @@ void MainWindow::updateNavigationActions() {
         editPositionAction_->setEnabled(!gameController_->isComputerGameActive() &&
                                         !gameController_->isGameAuditActive());
     }
+    if (rotatePositionAction_) {
+        rotatePositionAction_->setEnabled(!gameController_->isComputerGameActive() &&
+                                          !gameController_->isComputerGamePending() &&
+                                          !gameController_->isGameAuditActive());
+    }
 }
 
 void MainWindow::stopEngine() {
@@ -2260,6 +2269,18 @@ void MainWindow::editPosition() {
     }
 
     if (gameController_->loadFen(dialog.fen(), tr("Position edited."))) {
+        clearLoadedPgnSource();
+    }
+}
+
+void MainWindow::rotatePosition180() {
+    if (gameController_->isComputerGameActive() ||
+        gameController_->isComputerGamePending() ||
+        gameController_->isGameAuditActive()) {
+        return;
+    }
+
+    if (gameController_->rotatePosition180()) {
         clearLoadedPgnSource();
     }
 }
@@ -2542,6 +2563,11 @@ void MainWindow::refreshAuditUi() {
     if (editPositionAction_) {
         editPositionAction_->setEnabled(!gameController_->isComputerGameActive() && !active);
     }
+    if (rotatePositionAction_) {
+        rotatePositionAction_->setEnabled(!gameController_->isComputerGameActive() &&
+                                          !gameController_->isComputerGamePending() &&
+                                          !active);
+    }
 }
 
 void MainWindow::setActivityMessage(const QString &message) {
@@ -2782,6 +2808,17 @@ void MainWindow::setupUi() {
     addAction(editPositionAction_);
     connect(editPositionAction_, &QAction::triggered,
             this, &MainWindow::editPosition);
+
+    rotatePositionAction_ = menuBoard->addAction(tr("Rotate position 180°"));
+    rotatePositionAction_->setObjectName(QStringLiteral("rotatePositionAction"));
+    rotatePositionAction_->setShortcut(QKeySequence(tr("Ctrl+Shift+E")));
+    rotatePositionAction_->setShortcutContext(Qt::WindowShortcut);
+    rotatePositionAction_->setToolTip(
+        tr("Rotate the board position 180° (swaps ranks 1–8 and files a–h)"));
+    rotatePositionAction_->setStatusTip(rotatePositionAction_->toolTip());
+    addAction(rotatePositionAction_);
+    connect(rotatePositionAction_, &QAction::triggered,
+            this, &MainWindow::rotatePosition180);
     menuBoard->addSeparator();
 
     showComputerMoveAction_ = menuBoard->addAction(
@@ -3227,6 +3264,8 @@ void MainWindow::setupUi() {
     whiteToPlayAction->setObjectName(QStringLiteral("whiteToPlayWidgetAction"));
     whiteToPlayAction->setDefaultWidget(whiteToPlayCheckBox_);
     positionToolsMenu->addAction(whiteToPlayAction);
+    positionToolsMenu->addAction(rotatePositionAction_);
+    positionToolsMenu->addSeparator();
 
     showComputerMoveCheckBox_ = new QCheckBox(
         tr("Show computer's planned move"), positionToolsMenu);

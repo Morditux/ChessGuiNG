@@ -585,7 +585,7 @@ void PositionEditorDialog::setupUi(ChessBoard::BoardTheme theme, bool flipped) {
     hintLabel->setWordWrap(true);
     paletteLayout->addWidget(hintLabel);
 
-    auto *presetsRow = new QHBoxLayout();
+    auto *presetsGrid = new QGridLayout();
     auto *startPosButton = new QPushButton(tr("Starting position"), paletteGroup);
     startPosButton->setObjectName(QStringLiteral("startPositionButton"));
     startPosButton->setAutoDefault(false);
@@ -609,10 +609,19 @@ void PositionEditorDialog::setupUi(ChessBoard::BoardTheme theme, bool flipped) {
         editorBoard_->setFlipped(!editorBoard_->isFlipped());
     });
 
-    presetsRow->addWidget(startPosButton);
-    presetsRow->addWidget(clearBoardButton);
-    presetsRow->addWidget(flipButton);
-    paletteLayout->addLayout(presetsRow);
+    rotateButton_ = new QPushButton(tr("Rotate 180°"), paletteGroup);
+    rotateButton_->setObjectName(QStringLiteral("editorRotateButton"));
+    rotateButton_->setAutoDefault(false);
+    rotateButton_->setToolTip(
+        tr("Rotate the position 180° (swaps ranks 1–8 and files a–h)"));
+    connect(rotateButton_, &QPushButton::clicked,
+            this, &PositionEditorDialog::rotatePosition180);
+
+    presetsGrid->addWidget(startPosButton, 0, 0);
+    presetsGrid->addWidget(clearBoardButton, 0, 1);
+    presetsGrid->addWidget(flipButton, 1, 0);
+    presetsGrid->addWidget(rotateButton_, 1, 1);
+    paletteLayout->addLayout(presetsGrid);
 
     controlsColumn->addWidget(paletteGroup);
 
@@ -783,6 +792,33 @@ QLineEdit *PositionEditorDialog::fenEdit() const { return fenEdit_; }
 QLabel *PositionEditorDialog::validationLabel() const { return validationLabel_; }
 QPushButton *PositionEditorDialog::okButton() const {
     return buttonBox_ != nullptr ? buttonBox_->button(QDialogButtonBox::Ok) : nullptr;
+}
+QPushButton *PositionEditorDialog::rotateButton() const { return rotateButton_; }
+
+void PositionEditorDialog::rotatePosition180() {
+    const Rules::Board &source = editorBoard_->board();
+    Rules::Board rotated{};
+    for (int row = 0; row < 8; ++row) {
+        for (int col = 0; col < 8; ++col) {
+            rotated[7 - row][7 - col] = source[row][col];
+        }
+    }
+    editorBoard_->setBoard(rotated);
+
+    updating_ = true;
+    updateCastlingAvailability();
+    whiteKingSideCheck_->setChecked(whiteKingSideCheck_->isEnabled());
+    whiteQueenSideCheck_->setChecked(whiteQueenSideCheck_->isEnabled());
+    blackKingSideCheck_->setChecked(blackKingSideCheck_->isEnabled());
+    blackQueenSideCheck_->setChecked(blackQueenSideCheck_->isEnabled());
+    updateEnPassantOptions(QStringLiteral("-"));
+    const QString generatedFen = buildFenFromControls();
+    if (fenEdit_ != nullptr) {
+        const QSignalBlocker blocker(fenEdit_);
+        fenEdit_->setText(generatedFen);
+    }
+    updating_ = false;
+    validateAndUpdateStatus(generatedFen);
 }
 QComboBox *PositionEditorDialog::enPassantCombo() const { return enPassantCombo_; }
 QCheckBox *PositionEditorDialog::whiteKingSideCheck() const { return whiteKingSideCheck_; }

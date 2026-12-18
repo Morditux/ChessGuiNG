@@ -44,10 +44,12 @@ public:
                        const std::optional<Rules::Piece> &piece);
     [[nodiscard]] std::optional<Rules::Piece> boardPiece(Rules::Position pos) const;
     void loadFenIntoEditor(const QString &fenText);
+    void rotatePosition180();
 
     [[nodiscard]] QLineEdit *fenEdit() const;
     [[nodiscard]] QLabel *validationLabel() const;
     [[nodiscard]] QPushButton *okButton() const;
+    [[nodiscard]] QPushButton *rotateButton() const;
     [[nodiscard]] QComboBox *enPassantCombo() const;
     [[nodiscard]] QCheckBox *whiteKingSideCheck() const;
     [[nodiscard]] QCheckBox *whiteQueenSideCheck() const;
@@ -79,6 +81,7 @@ private:
     QLineEdit *fenEdit_ = nullptr;
     QLabel *validationLabel_ = nullptr;
     QDialogButtonBox *buttonBox_ = nullptr;
+    QPushButton *rotateButton_ = nullptr;
     bool updating_ = false;
     bool valid_ = false;
 };

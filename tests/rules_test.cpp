@@ -922,7 +922,8 @@ void RulesTest::testMovePreviewControls() {
     QVERIFY(positionToolsButton != nullptr);
     QVERIFY(positionToolsMenu != nullptr);
     QCOMPARE(positionToolsButton->menu(), positionToolsMenu);
-    QCOMPARE(positionToolsMenu->actions().size(), 5);
+    QCOMPARE(positionToolsMenu->actions().size(), 7);
+    QVERIFY(positionToolsMenu->actions().contains(window.rotatePositionAction()));
 
     const auto widgetActions = positionToolsMenu->findChildren<QWidgetAction *>();
     QCOMPARE(widgetActions.size(), 5);

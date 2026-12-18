@@ -57,10 +57,9 @@ public:
         float minConfidence = 0.0f;
 
         /**
-         * Orientation selected by the pawn-rank heuristic. It is Auto when
-         * the input placement is kept and Flipped180 when it is rotated 180
-         * degrees. If the position does not contain pawns for both sides,
-         * the value is Auto because the orientation cannot be inferred.
+         * Orientation selected by the position orientation heuristic. It is
+         * Auto when the input placement is kept and Flipped180 when it is
+         * rotated 180 degrees.
          */
         Orientation orientation = Orientation::Auto;
     };
@@ -120,6 +119,33 @@ public:
      */
     [[nodiscard]] Result recognize(const QImage& image,
                                    const BoardDetector::Candidate& board) const;
+
+    /**
+     * Rotates a compressed placement by 180 degrees.
+     *
+     * @param placement Eight slash-separated FEN ranks.
+     * @return The rotated placement in compressed FEN notation.
+     * @throws std::runtime_error if placement is not an eight-by-eight board.
+     */
+    [[nodiscard]] static QString flipPlacement(const QString& placement);
+
+    /**
+     * Chooses the most plausible board orientation from piece locations.
+     *
+     * Combines antisymmetric rank evidence from pawns, kings, other pieces,
+     * and home-square king/rook alignment. Because White-at-bottom is the
+     * standard convention, the placement is rotated 180 degrees only when
+     * the combined evidence clearly indicates a Black-at-bottom view.
+     *
+     * @param placement Placement to evaluate.
+     * @param orientation Optional output set to Orientation::Auto for the
+     *                    input placement or Orientation::Flipped180 for the
+     *                    rotated placement.
+     * @return The selected placement.
+     * @throws std::runtime_error if placement is not an eight-by-eight board.
+     */
+    [[nodiscard]] static QString resolveOrientation(const QString& placement,
+                                                    Orientation* orientation = nullptr);
 
 private:
     /** Intermediate classifier output before orientation resolution. */
@@ -187,34 +213,6 @@ private:
      * @return The compressed FEN rank.
      */
     [[nodiscard]] static QString compressRank(const QString& expandedRank);
-
-    /**
-     * Rotates a compressed placement by 180 degrees.
-     *
-     * @param placement Eight slash-separated FEN ranks.
-     * @return The rotated placement in compressed FEN notation.
-     * @throws std::runtime_error if placement is not an eight-by-eight board.
-     */
-    [[nodiscard]] static QString flipPlacement(const QString& placement);
-
-    /**
-     * Chooses the most plausible board orientation from pawn locations.
-     *
-     * The heuristic compares the average rank of white and black pawns in
-     * the input placement and in its 180-degree rotation. It prefers the
-     * arrangement where black pawns are farther up the board than white
-     * pawns. If either side has no pawns, no reliable decision is possible
-     * and the input placement is returned unchanged.
-     *
-     * @param placement Placement to evaluate.
-     * @param orientation Optional output set to Orientation::Auto for the
-     *                    input placement or Orientation::Flipped180 for the
-     *                    rotated placement.
-     * @return The selected placement.
-     * @throws std::runtime_error if placement is not an eight-by-eight board.
-     */
-    [[nodiscard]] static QString resolveOrientation(const QString& placement,
-                                                    Orientation* orientation);
 
     /**
      * Appends the non-placement fields to a board placement.

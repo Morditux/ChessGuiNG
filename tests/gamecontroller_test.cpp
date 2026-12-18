@@ -205,6 +205,7 @@ private slots:
     void testBuiltinEngineDifficultyConfig();
     void testBuiltinEngineGameWithoutExternalEngine();
     void testBuiltinStrongPonderingAndCancel();
+    void testRotatePosition180();
 };
 
 void GameControllerTest::initTestCase() {
@@ -1912,6 +1913,33 @@ void GameControllerTest::testBuiltinStrongPonderingAndCancel() {
 
     controller.cancelComputerGame();
     QVERIFY(!controller.isComputerGameActive());
+}
+
+void GameControllerTest::testRotatePosition180() {
+    GameController controller;
+    QVERIFY(controller.loadFen(
+        QStringLiteral("8/8/8/3K4/3p2P1/3p4/P6q/2k5 b - - 0 1")));
+    QVERIFY(controller.rotatePosition180());
+    QCOMPARE(controller.rules().toFen(),
+             QStringLiteral("5k2/q6P/4p3/1P2p3/4K3/8/8/8 b - - 0 1"));
+
+    // Rotating a flipped starting position restores castling rights.
+    QVERIFY(controller.loadFen(
+        QStringLiteral("RNBKQBNR/PPPPPPPP/8/8/8/8/pppppppp/rnbkqbnr w - - 0 1")));
+    QVERIFY(controller.rotatePosition180());
+    QCOMPARE(controller.rules().toFen(),
+             QStringLiteral("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+
+    // Refused during an active computer game.
+    ComputerGameSettings settings;
+    settings.useBuiltinEngine = true;
+    settings.builtinDifficulty = ComputerGameSettings::BuiltinDifficulty::Strong;
+    settings.enginePlaysWhite = false;
+    settings.timeLimitMilliseconds = 60000;
+    controller.startComputerGame(settings);
+    QVERIFY(controller.isComputerGameActive());
+    QVERIFY(!controller.rotatePosition180());
+    controller.cancelComputerGame();
 }
 
 QTEST_GUILESS_MAIN(GameControllerTest)

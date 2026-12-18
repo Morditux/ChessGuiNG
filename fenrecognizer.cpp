@@ -464,63 +464,70 @@ QString FenRecognizer::flipPlacement(const QString &placement) {
 QString FenRecognizer::resolveOrientation(const QString &placement,
                                           FenRecognizer::Orientation *orientation) {
     const QString expanded = expandedPlacement(placement);
-    double whiteSum = 0.0;
-    double blackSum = 0.0;
-    int whiteCount = 0;
-    int blackCount = 0;
+
+    // Antisymmetric orientation evidence: positive favors keeping the board as
+    // read (White at bottom, Black at top); negative favors rotating 180°.
+    // Centered rank (rank - 4.5) negates exactly under a 180° rotation.
+    constexpr double PawnWeight = 1.0;
+    constexpr double KingWeight = 1.5;
+    constexpr double PieceWeight = 0.4;
+    constexpr double HomeCastleWeight = 4.0;
+    // White-at-bottom is the default convention; only flip when the evidence
+    // that the screenshot is viewed from Black's perspective is clear, so
+    // ambiguous endgames with crossed passed pawns are not inverted.
+    constexpr double FlipThreshold = 5.0;
+
+    double naturalness = 0.0;
 
     for (int row = 0; row < 8; ++row) {
-        const int rank = 8 - row;
-        const QString current = expanded.mid(row * 8, 8);
-
-        for (const QChar piece: current) {
-            if (piece == QLatin1Char('P')) {
-                whiteSum += rank;
-                ++whiteCount;
-            } else if (piece == QLatin1Char('p')) {
-                blackSum += rank;
-                ++blackCount;
+        const double centeredRank = static_cast<double>(8 - row) - 4.5;
+        for (int file = 0; file < 8; ++file) {
+            const char piece = expanded[row * 8 + file].toLatin1();
+            switch (piece) {
+            case 'p': naturalness += PawnWeight * centeredRank; break;
+            case 'P': naturalness -= PawnWeight * centeredRank; break;
+            case 'k': naturalness += KingWeight * centeredRank; break;
+            case 'K': naturalness -= KingWeight * centeredRank; break;
+            case 'q':
+            case 'r':
+            case 'b':
+            case 'n':
+                naturalness += PieceWeight * centeredRank;
+                break;
+            case 'Q':
+            case 'R':
+            case 'B':
+            case 'N':
+                naturalness -= PieceWeight * centeredRank;
+                break;
+            default:
+                break;
             }
         }
     }
 
-    if (orientation != nullptr)
-        *orientation = FenRecognizer::Orientation::Auto;
+    // Home-square king/rook alignment also breaks file symmetry: e1/e8 map to
+    // d8/d1 under a 180° rotation.
+    const auto hasPiece = [&](int row, int file, char piece) {
+        return expanded[row * 8 + file].toLatin1() == piece;
+    };
+    if (hasPiece(7, 4, 'K') && (hasPiece(7, 0, 'R') || hasPiece(7, 7, 'R')))
+        naturalness += HomeCastleWeight;
+    if (hasPiece(0, 4, 'k') && (hasPiece(0, 0, 'r') || hasPiece(0, 7, 'r')))
+        naturalness += HomeCastleWeight;
+    if (hasPiece(0, 3, 'K') && (hasPiece(0, 0, 'R') || hasPiece(0, 7, 'R')))
+        naturalness -= HomeCastleWeight;
+    if (hasPiece(7, 3, 'k') && (hasPiece(7, 0, 'r') || hasPiece(7, 7, 'r')))
+        naturalness -= HomeCastleWeight;
 
-    // With no pawns of either colour, orientation cannot be inferred.
-    if (whiteCount == 0 || blackCount == 0)
-        return placement;
-
-    const double readNaturalness =
-            blackSum / static_cast<double>(blackCount) -
-            whiteSum / static_cast<double>(whiteCount);
-
-    const QString rotated = flipPlacement(placement);
-    const QString rotatedExpanded = expandedPlacement(rotated);
-    double rotatedWhiteSum = 0.0;
-    double rotatedBlackSum = 0.0;
-
-    for (int row = 0; row < 8; ++row) {
-        const int rank = 8 - row;
-        const QString current = rotatedExpanded.mid(row * 8, 8);
-        for (const QChar piece: current) {
-            if (piece == QLatin1Char('P'))
-                rotatedWhiteSum += rank;
-            else if (piece == QLatin1Char('p'))
-                rotatedBlackSum += rank;
-        }
-    }
-
-    const double rotatedNaturalness =
-            rotatedBlackSum / static_cast<double>(blackCount) -
-            rotatedWhiteSum / static_cast<double>(whiteCount);
-
-    if (rotatedNaturalness > readNaturalness) {
+    if (naturalness < -FlipThreshold) {
         if (orientation != nullptr)
             *orientation = FenRecognizer::Orientation::Flipped180;
-        return rotated;
+        return flipPlacement(placement);
     }
 
+    if (orientation != nullptr)
+        *orientation = FenRecognizer::Orientation::Auto;
     return placement;
 }
 

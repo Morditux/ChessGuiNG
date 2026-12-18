@@ -468,6 +468,91 @@ void GameController::setSideToMove(bool whiteToMove) {
                                  : tr("Black")));
 }
 
+bool GameController::rotatePosition180() {
+    if (computerGameActive_ || pendingComputerGameStart_ || auditActive_) {
+        return false;
+    }
+
+    const Rules::Board &source = rules_.board();
+    Rules::Board rotated{};
+    for (int row = 0; row < 8; ++row) {
+        for (int col = 0; col < 8; ++col) {
+            rotated[7 - row][7 - col] = source[row][col];
+        }
+    }
+
+    const auto pieceChar = [](const Rules::Piece &piece) -> QChar {
+        QChar ch;
+        switch (piece.type) {
+        case Rules::PieceType::Pawn:   ch = QLatin1Char('P'); break;
+        case Rules::PieceType::Knight: ch = QLatin1Char('N'); break;
+        case Rules::PieceType::Bishop: ch = QLatin1Char('B'); break;
+        case Rules::PieceType::Rook:   ch = QLatin1Char('R'); break;
+        case Rules::PieceType::Queen:  ch = QLatin1Char('Q'); break;
+        case Rules::PieceType::King:   ch = QLatin1Char('K'); break;
+        case Rules::PieceType::None:   return QLatin1Char('1');
+        }
+        return piece.color == Rules::Color::White ? ch : ch.toLower();
+    };
+
+    QStringList ranks;
+    ranks.reserve(8);
+    for (int row = 0; row < 8; ++row) {
+        QString rankStr;
+        int empty = 0;
+        for (int col = 0; col < 8; ++col) {
+            const auto &piece = rotated[row][col];
+            if (!piece.has_value()) {
+                ++empty;
+            } else {
+                if (empty > 0) {
+                    rankStr += QString::number(empty);
+                    empty = 0;
+                }
+                rankStr += pieceChar(*piece);
+            }
+        }
+        if (empty > 0) {
+            rankStr += QString::number(empty);
+        }
+        ranks.append(rankStr);
+    }
+
+    const auto hasPiece = [&](int row, int col, Rules::PieceType type, Rules::Color color) {
+        const auto &piece = rotated[row][col];
+        return piece.has_value() && piece->type == type && piece->color == color;
+    };
+
+    QString castling;
+    if (hasPiece(7, 4, Rules::PieceType::King, Rules::Color::White) &&
+        hasPiece(7, 7, Rules::PieceType::Rook, Rules::Color::White)) {
+        castling += QLatin1Char('K');
+    }
+    if (hasPiece(7, 4, Rules::PieceType::King, Rules::Color::White) &&
+        hasPiece(7, 0, Rules::PieceType::Rook, Rules::Color::White)) {
+        castling += QLatin1Char('Q');
+    }
+    if (hasPiece(0, 4, Rules::PieceType::King, Rules::Color::Black) &&
+        hasPiece(0, 7, Rules::PieceType::Rook, Rules::Color::Black)) {
+        castling += QLatin1Char('k');
+    }
+    if (hasPiece(0, 4, Rules::PieceType::King, Rules::Color::Black) &&
+        hasPiece(0, 0, Rules::PieceType::Rook, Rules::Color::Black)) {
+        castling += QLatin1Char('q');
+    }
+    if (castling.isEmpty()) {
+        castling = QStringLiteral("-");
+    }
+
+    const QString side = rules_.currentPlayer() == Rules::Color::White
+                             ? QStringLiteral("w")
+                             : QStringLiteral("b");
+    const QString rotatedFen =
+        QStringLiteral("%1 %2 %3 - 0 1").arg(ranks.join(QLatin1Char('/')), side, castling);
+
+    return loadFen(rotatedFen, tr("Position rotated 180°."));
+}
+
 bool GameController::stepBack() {
     if (auditActive_ || !canStepBack()) {
         return false;

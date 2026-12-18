@@ -15,6 +15,7 @@
 
 #include "appconfig.h"
 #include "chessboard.h"
+#include "gamecontroller.h"
 #include "mainwindow.h"
 #include "positioneditordialog.h"
 
@@ -27,6 +28,7 @@ private slots:
     void testCastlingAvailabilityTracksPieces();
     void testLiveFenEditing();
     void testEnPassantOptionsTrackPawns();
+    void testRotatePosition180();
     void testMainWindowBoardSettingsPersistence();
 };
 
@@ -110,6 +112,26 @@ void PositionEditorDialogTest::testEnPassantOptionsTrackPawns() {
     QCOMPARE(dialog.enPassantCombo()->findText(QStringLiteral("d6")), -1);
 }
 
+void PositionEditorDialogTest::testRotatePosition180() {
+    const QString flippedEndgame =
+        QStringLiteral("8/8/8/3K4/3p2P1/3p4/P6q/2k5 b - - 0 1");
+    PositionEditorDialog dialog(flippedEndgame);
+    QVERIFY(dialog.rotateButton() != nullptr);
+
+    dialog.rotateButton()->click();
+    QVERIFY(dialog.isPositionValid());
+    QCOMPARE(dialog.fen(),
+             QStringLiteral("5k2/q6P/4p3/1P2p3/4K3/8/8/8 b - - 0 1"));
+
+    // Rotating a flipped starting position restores home castling rights.
+    dialog.loadFenIntoEditor(
+        QStringLiteral("RNBKQBNR/PPPPPPPP/8/8/8/8/pppppppp/rnbkqbnr w - - 0 1"));
+    dialog.rotatePosition180();
+    QVERIFY(dialog.isPositionValid());
+    QCOMPARE(dialog.fen(),
+             QStringLiteral("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+}
+
 void PositionEditorDialogTest::testMainWindowBoardSettingsPersistence() {
     QTemporaryDir tempDir;
     QVERIFY(tempDir.isValid());
@@ -121,6 +143,15 @@ void PositionEditorDialogTest::testMainWindowBoardSettingsPersistence() {
         QCOMPARE(window.editPositionAction()->shortcut().toString(QKeySequence::PortableText),
                  QStringLiteral("Ctrl+E"));
         QVERIFY(window.editPositionAction()->isEnabled());
+        QVERIFY(window.rotatePositionAction() != nullptr);
+        QCOMPARE(window.rotatePositionAction()->shortcut().toString(QKeySequence::PortableText),
+                 QStringLiteral("Ctrl+Shift+E"));
+        QVERIFY(window.rotatePositionAction()->isEnabled());
+        QVERIFY(window.gameController()->loadFen(
+            QStringLiteral("8/8/8/3K4/3p2P1/3p4/P6q/2k5 w - - 0 1")));
+        window.rotatePositionAction()->trigger();
+        QCOMPARE(window.gameController()->rules().toFen(),
+                 QStringLiteral("5k2/q6P/4p3/1P2p3/4K3/8/8/8 w - - 0 1"));
         QVERIFY(window.animateMovesAction()->isChecked());
         window.animateMovesAction()->setChecked(false);
         QVERIFY(!window.chessBoard()->moveAnimationsEnabled());

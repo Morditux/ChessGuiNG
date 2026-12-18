@@ -74,6 +74,7 @@ public:
     bool loadPgn(const QString &pgnContent);
     void newGame();
     void setSideToMove(bool whiteToMove);
+    bool rotatePosition180();
 
     // Human move intent; validates, records and continues the game flow.
     bool requestMove(Rules::Position from, Rules::Position to,
