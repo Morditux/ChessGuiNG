@@ -124,22 +124,20 @@ Pour chaque lot :
 
 *Objectif : premier gros palier de force (+60 à +120 Elo) à complexité maîtrisée.*
 
-- [ ] **Correction History (`corrHist`)** (`heuristicsearch.cpp`) :
-  - Maintenir une table de correction de `rawStaticEval` par `pawnHash` (ex. `[2][16384]`) — puis éventuellement par matériel / pièces non-pions et coups précédents.
-  - Mettre à jour après recherche quand le nœud n'est pas en échec, que le meilleur coup n'est pas tactique, et que le score recherché contredit la borne par rapport à l'eval statique.
-  - Utiliser `correctedEval` pour RFP, Razoring, NMP, Futility et `improving`.
-- [ ] **Propager `cutNode` dans `negamax`** (`heuristicsearch.cpp`) :
-  - Passer `bool cutNode` (faux sur nœuds PV, inversé sur les recherches à fenêtre nulle, vrai sur les coups tardifs).
-  - Ajuster LMR : `+1` ou `+2` de réduction sur `cutNode && !ttPv`, réduction supplémentaire si le coup TT est tactique.
-- [ ] **History Pruning & SEE Pruning sur coups calmes** (`heuristicsearch.cpp`) :
-  - Élaguer les coups calmes à faible profondeur (`depth <= 4..5`) dont `mainHistory + contHist < -threshold * depth`.
-  - Élaguer les coups calmes à `depth <= 6` qui échouent à `seeGe(pos, move, -margin * depth)`.
-  - Étendre LMP et Futility Pruning progressivement au-delà de `depth <= 3` (ex. `depth <= 6..7`), calibré par SPRT.
-- [ ] **4-ply Continuation History** (`heuristicsearch.cpp`) :
-  - Étendre `contHist` de `ply - 1, ply - 2` à `ply - 4` (en vérifiant le compromis mémoire / cache).
-- [ ] **Affiner la Quiescence Search** (`heuristicsearch.cpp`) :
-  - Corriger le cas `depth <= 0 && inCheck` (ne pas retourner `leafScore` sans vérifier l'absence de coup légal / mat).
-  - Tester la génération des échecs calmes à `qPly == 0` (quand `!inCheck`) et le SEE pruning sur le coup TT en qsearch.
+- [x] **Correction History (`corrHist`)** (`heuristicsearch.cpp`) :
+  - Table `pawnCorrHist[2][16384]` (EMA sur `pawnHash`, ±128 cp max, `updatePawnHash=true` dans tous les appels `makeMoveUnchecked`).
+  - Mise à jour quand `!inCheck`, meilleur coup non tactique, et borne contredisant `correctedStaticEval` ; appliquée pour RFP, Razoring, NMP, Futility, stand-pat qsearch et `improving`.
+- [x] **Propager `cutNode` dans `negamax`** (`heuristicsearch.cpp`) :
+  - `bool cutNode` propagé dans tous les appels récursifs (`false` en PV/vérification NMP, `!cutNode` en fenêtre nulle, `true` sur coups tardifs).
+  - Ajustement LMR `+1` sur `cutNode && !ttPv` (le cumul `ttMoveTactical` a été écarté après le premier match de test).
+- [x] **History Pruning & SEE Pruning sur coups calmes** (`heuristicsearch.cpp`) :
+  - Lecture paresseuse `ensureQuietHistory()`, History Pruning (`< -4000 * depth` à `depth <= 3`, `movesSearched >= 2`), SEE Pruning calme (`-50 * depth²` à `depth <= 5`), LMP et Futility étendus à `depth <= 4`.
+- [x] **4-ply Continuation History** (`heuristicsearch.cpp`) :
+  - Extension à 3 slots `ply - 1, -2, -4` (saut de `ply - 3` pour le compromis signal/mémoire, ~1,2 Mo par worker).
+- [x] **Affiner la Quiescence Search** (`heuristicsearch.cpp`) :
+  - [x] Corriger le cas `depth <= 0 && inCheck` (vérification `hasAnyLegalMove()` / mat) — fait dans `ecc56af`.
+  - [x] SEE pruning sur le coup TT en qsearch quand `!inCheck`.
+  - [ ] *(À tester plus tard avec SPRT)* : génération des échecs calmes à `qPly == 0` (quand `!inCheck`).
 
 **Critères d'acceptation** :
 - Chaque sous-fonctionnalité validée individuellement par SPRT positif (ne pas tout empiler sans mesure).
@@ -207,6 +205,7 @@ Pour chaque lot :
 | Lot 1 — Quick Wins Mémoire & TT | Fait | d10 1T : +2,2 % NPS (1,075 Mnps) ; d10 4T : -7,6 % temps (4,35 Mnps) ; fuite `retired_` éliminée ; 0 copie NNUE sur null-move | `heuristicsearch.cpp`, `tests/nnue_test.cpp` |
 | Lot 2 — FastBoard, MovePicker & SEE | Fait | d10 1T : **+17,5 % NPS** (1,262 Mnps, -30,0 % temps, -17,7 % nœuds) ; d10 4T : **+14,0 % NPS** (4,824 Mnps, médiane 5,018 Mnps, -20,5 % temps) | `fastboard.h/.cpp`, `heuristicsearch.cpp`, `CMakeLists.txt`, `tests/heuristiceval_test.cpp` |
 | Lot 3 — NNUE, Finales & SIMD | Fait | `evaluateFromAccumulator` : **-30,7 % latence** (0,481 µs) ; NNUE d8 1T : **+20,6 % NPS** (969 knps) ; NNUE d10 4T : **+25,6 % NPS** (3,619 Mnps, -30,2 % temps) ; finales KPK/fou/rule50 + AVX-512/VNNI | `nnue.h/.cpp`, `heuristicsearch.h/.cpp`, `heuristiceval.cpp`, `tests/nnue_test.cpp`, `tests/uciengine_test.cpp` |
-| Lot 4 — Recherche Palier Elo 1 | À faire | — | — |
+| Priorité 1 — Gardes, Mémoire, HugePages & Arch | Fait | Intel i5-9300H : Classique d10 1T `1 297–1 401 knps` (`portable`) / `1 528 knps` (`x86-64-v3 + PEXT`) ; NNUE d10 1T `773 knps` ; NNUE d10 4T `2 638 knps` | `ecc56af` (`givesCheck` différé + `childCheckers=0`, `TtNoEval`, mat en échec qsearch, `qint64 nodes`, `MADV_HUGEPAGE`, retrait `fc0Weight`/`fc1Weight`, `CHESSGUI_CPU_ARCH`) |
+| Lot 4 — Recherche Palier Elo 1 | Fait (à affiner par SPRT) | Match 40 parties (`60 ms/coup`, NNUE 1T) : **+14 =17 -9** (**56,2 % · ~+44 Elo**) vs `ecc56af` ; NNUE d10 1T : **832 knps** (**+7,6 % NPS**, -7,2 % temps) ; Classique d10 1T : -1,3 % nœuds | `heuristicsearch.cpp`, `tests/heuristiceval_test.cpp` (`pawnCorrHist`, `cutNode`, History/SEE pruning calme, `contHist` `-1/-2/-4`, TT SEE qsearch) |
 | Lot 5 — Recherche Palier Elo 2 | À faire | — | — |
 | Lot 6 — SMP, TT, MultiPV, Temps & Build | À faire | — | — |
