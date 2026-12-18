@@ -148,20 +148,18 @@ Pour chaque lot :
 
 *Objectif : renforcer nettement la profondeur tactique (+60 à +110 Elo supplémentaires).*
 
-- [ ] **Singular Extensions (SE) + Multi-Cut + Negative Extensions** (`heuristicsearch.cpp`) :
-  - Ajouter `FastMove excludedMove = NoFastMove` dans le contexte de pli (`SearchState` par pli).
-  - À `depth >= 7`, si un coup TT existe avec `ttDepth >= depth - 3`, `flag != TtUpper`, score non-mat et `excludedMove == NoFastMove` :
-    - Calculer `singularBeta = ttValue - k * depth` et chercher à `depth / 2` en excluant `ttMove`.
-    - Si `singularScore < singularBeta` : extension `+1` (voire `+2` si marge très forte et budget d'extensions doubles).
-    - Si `singularBeta >= beta` : *Multi-Cut* (retour immédiat `singularBeta`).
-    - Si `ttValue >= beta` ou `cutNode` : *Negative Extension* (`-1`).
-- [ ] **ProbCut** (`heuristicsearch.cpp`) :
-  - Sur nœuds non-PV à `depth >= 5` hors échec (`|beta| < MateThreshold`), tester les captures passant `seeGe(pos, move, probCutBeta - eval)` à `depth - 4` sur la fenêtre `(probCutBeta - 1, probCutBeta)`.
-  - Si un coup dépasse `probCutBeta`, stocker en TT et couper.
-- [ ] **Deeper / Shallower LMR re-search** (`heuristicsearch.cpp`) :
-  - Lorsqu'une recherche réduite LMR dépasse `alpha`, moduler la profondeur de re-search (`newDepth + 1` si le score dépasse largement `best`, `newDepth - 1` s'il reste bas).
-- [ ] **Table PV triangulaire par worker** (`heuristicsearch.cpp`) :
-  - Remplacer la dépendance exclusive à la TT (`extractPrincipalVariation`, plafonnée à 16 plis) par une table PV triangulaire `[MaxSearchPly][MaxSearchPly]` mise à jour sur amélioration de `alpha` en nœud PV.
+- [x] **Singular Extensions (SE) + Multi-Cut + Negative Extensions** (`heuristicsearch.cpp`) :
+  - `FastMove excludedMove[MaxSearchPly + 2]` et `uint8_t doubleExtensions[MaxSearchPly + 2]` dans `SearchState`.
+  - À `ply > 0`, `depth >= 7`, `hitDepth >= depth - 3`, `hitFlag != TtEmpty && hitFlag != TtUpper`, `|hitValue| < MateThreshold - 128` et `excludedMove == NoFastMove` :
+    - Recherche singulière à `(depth - 1) / 2` autour de `singularBeta = hitValue - 2 * depth`.
+    - Extension `+1` (ou `+2` hors PV si `singularScore < singularBeta - 20` et `doubleExtensions < 5`), *Multi-Cut* (`return singularBeta` si `singularBeta >= beta`), extension négative `-1` si `hitValue >= beta || cutNode`.
+- [x] **ProbCut** (`heuristicsearch.cpp`) :
+  - Sur nœuds non-PV hors échec/nœud exclu à `depth >= 5` (`|beta| < MateThreshold`), teste les captures passant `seeGe(pos, move, probCutBeta - eval)` (`probCutBeta = beta + 200`) en quiescence puis à `depth - 4`.
+  - Stockage TT `TtLower` à `depth - 3` et coupure immédiate si `pcScore >= probCutBeta`.
+- [x] **Deeper / Shallower LMR re-search** (`heuristicsearch.cpp`) :
+  - Sur dépassement d’`alpha` après réduction LMR : `newDepth + 1` si `score > best + 35 + 2 * newDepth`, `newDepth - 1` si `score < best + newDepth` (et strictement supérieur à `newDepth - reduction`).
+- [x] **Table PV triangulaire par worker** (`heuristicsearch.cpp`) :
+  - Table `pvTable[MaxSearchPly + 2][MaxSearchPly + 2]` / `pvLength[]` dans `SearchState`, mise à jour sur amélioration de `alpha` en nœud PV (sans restriction `score < beta` dans `negamax`/`quiescence` afin de conserver les derniers coups de mat malgré le *Mate Distance Pruning*), avec repli sur `extractPrincipalVariation()`.
 
 **Critères d'acceptation** :
 - Validation SPRT pour SE, ProbCut et Deeper/Shallower LMR.
@@ -207,5 +205,5 @@ Pour chaque lot :
 | Lot 3 — NNUE, Finales & SIMD | Fait | `evaluateFromAccumulator` : **-30,7 % latence** (0,481 µs) ; NNUE d8 1T : **+20,6 % NPS** (969 knps) ; NNUE d10 4T : **+25,6 % NPS** (3,619 Mnps, -30,2 % temps) ; finales KPK/fou/rule50 + AVX-512/VNNI | `nnue.h/.cpp`, `heuristicsearch.h/.cpp`, `heuristiceval.cpp`, `tests/nnue_test.cpp`, `tests/uciengine_test.cpp` |
 | Priorité 1 — Gardes, Mémoire, HugePages & Arch | Fait | Intel i5-9300H : Classique d10 1T `1 297–1 401 knps` (`portable`) / `1 528 knps` (`x86-64-v3 + PEXT`) ; NNUE d10 1T `773 knps` ; NNUE d10 4T `2 638 knps` | `ecc56af` (`givesCheck` différé + `childCheckers=0`, `TtNoEval`, mat en échec qsearch, `qint64 nodes`, `MADV_HUGEPAGE`, retrait `fc0Weight`/`fc1Weight`, `CHESSGUI_CPU_ARCH`) |
 | Lot 4 — Recherche Palier Elo 1 | Fait (à affiner par SPRT) | Match 40 parties (`60 ms/coup`, NNUE 1T) : **+14 =17 -9** (**56,2 % · ~+44 Elo**) vs `ecc56af` ; NNUE d10 1T : **832 knps** (**+7,6 % NPS**, -7,2 % temps) ; Classique d10 1T : -1,3 % nœuds | `heuristicsearch.cpp`, `tests/heuristiceval_test.cpp` (`pawnCorrHist`, `cutNode`, History/SEE pruning calme, `contHist` `-1/-2/-4`, TT SEE qsearch) |
-| Lot 5 — Recherche Palier Elo 2 | À faire | — | — |
+| Lot 5 — Recherche Palier Elo 2 | Fait (à affiner par SPRT) | Match 40 parties (`80 ms/coup`, NNUE 1T) : **+18 =11 -11** (**58,8 % · ~+61 Elo**) vs Lot 4 (`8814a6f`) ; ~+105 Elo cumulés estimés depuis `ecc56af` | `heuristicsearch.cpp`, `tests/heuristiceval_test.cpp` (SE + Multi-Cut + Double/Neg Ext, ProbCut, Deeper/Shallower LMR, PV triangulaire) |
 | Lot 6 — SMP, TT, MultiPV, Temps & Build | À faire | — | — |

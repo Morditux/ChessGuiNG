@@ -36,6 +36,7 @@ constexpr int SearchInfinity = MateScore * 4;
 constexpr int MateThreshold = MateScore - 256;
 constexpr int MaxEvalScore = MateScore - 512;
 constexpr int MaxSearchPly = 64;
+constexpr int MaxDoubleExtensions = 5;
 constexpr int DeltaPruningMargin = 200;
 constexpr int MaxHistory = 16384;
 constexpr int MaxGameRepHistory = 128;
@@ -434,6 +435,10 @@ struct SearchControl {
 struct SearchState {
     WorkerMemory *mem = nullptr;
     FastMove killers[MaxSearchPly + 2][2]{};
+    FastMove excludedMove[MaxSearchPly + 2]{};
+    uint8_t doubleExtensions[MaxSearchPly + 2]{};
+    int pvLength[MaxSearchPly + 2]{};
+    FastMove pvTable[MaxSearchPly + 2][MaxSearchPly + 2]{};
     int staticEvals[MaxSearchPly + 2]{};
     uint8_t prevMovedByte[MaxSearchPly + 2]{};
     int8_t prevToSq[MaxSearchPly + 2]{};
@@ -456,6 +461,9 @@ struct SearchState {
 
     void clearPerSearch() {
         std::memset(killers, 0, sizeof(killers));
+        std::memset(excludedMove, 0, sizeof(excludedMove));
+        std::memset(doubleExtensions, 0, sizeof(doubleExtensions));
+        std::memset(pvLength, 0, sizeof(pvLength));
         std::fill(std::begin(staticEvals), std::end(staticEvals), TtNoEval);
         std::memset(prevMovedByte, 0, sizeof(prevMovedByte));
         std::memset(prevToSq, -1, sizeof(prevToSq));
@@ -544,14 +552,29 @@ bool limitsReached(SearchState &state) {
     return true;
 }
 
+inline void updatePv(SearchState &state, int ply, FastMove move) {
+    if (ply >= MaxSearchPly) {
+        return;
+    }
+    state.pvTable[ply][ply] = move;
+    const int childLen = std::min(state.pvLength[ply + 1], MaxSearchPly - 1);
+    for (int i = ply + 1; i < childLen; ++i) {
+        state.pvTable[ply][i] = state.pvTable[ply + 1][i];
+    }
+    state.pvLength[ply] = std::max(ply + 1, childLen);
+}
+
 bool probeTable(const SearchState &state, quint64 key, int ply, int depth,
                 int alpha, int beta, int halfmoveClock, FastMove &bestMove,
                 bool &hasBestMove, int &value, int &staticEval, bool &ttPv,
-                int &hitFlag, int &hitValue) {
+                int &hitFlag, int &hitValue, int *hitDepth = nullptr) {
     staticEval = TtNoEval;
     ttPv = false;
     hitFlag = TtEmpty;
     hitValue = 0;
+    if (hitDepth != nullptr) {
+        *hitDepth = -100;
+    }
     if (state.table == nullptr) {
         return false;
     }
@@ -580,6 +603,9 @@ bool probeTable(const SearchState &state, quint64 key, int ply, int depth,
         const int tableValue = valueFromTable(unpackScore(data), ply);
         hitFlag = flag;
         hitValue = tableValue;
+        if (hitDepth != nullptr) {
+            *hitDepth = storedDepth;
+        }
 
         if (storedDepth < depth || halfmoveClock >= 90) {
             return false;
@@ -1486,6 +1512,9 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
     if (limitsReached(state)) {
         return 0;
     }
+    if (pvNode && ply < MaxSearchPly) {
+        state.pvLength[ply] = ply;
+    }
     if (ply > state.seldepth) {
         state.seldepth = ply;
     }
@@ -1584,6 +1613,9 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
             bestMove = move;
             if (score > alpha) {
                 alpha = score;
+                if (pvNode) {
+                    updatePv(state, ply, move);
+                }
                 if (score >= beta) {
                     break;
                 }
@@ -1616,8 +1648,18 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
     if (limitsReached(state)) {
         return 0;
     }
+    if (pvNode && ply < MaxSearchPly) {
+        state.pvLength[ply] = ply;
+    }
     if (ply > state.seldepth) {
         state.seldepth = ply;
+    }
+
+    const bool excludedNode =
+        ply < MaxSearchPly && state.excludedMove[ply] != NoFastMove;
+    if (!excludedNode && ply < MaxSearchPly) {
+        state.doubleExtensions[ply] =
+            ply > 0 ? state.doubleExtensions[ply - 1] : 0;
     }
 
     const FastColor side = static_cast<FastColor>(pos.sideToMove);
@@ -1626,7 +1668,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
                                                : pos.computeCheckers();
     const bool inCheck = checkers != 0;
 
-    if (isPathDraw(pos, state, ply, inCheck)) {
+    if (!excludedNode && isPathDraw(pos, state, ply, inCheck)) {
         return 0;
     }
 
@@ -1646,17 +1688,19 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
     bool ttPv = pvNode;
     int hitFlag = TtEmpty;
     int hitValue = 0;
+    int hitDepth = -100;
 
-    if (useTable && probeTable(state, key, ply, depth, alpha, beta,
-                             pos.halfmoveClock, ttMove, hasTtMove, ttValue,
-                             ttStaticEval, ttPv, hitFlag, hitValue)) {
+    if (!excludedNode && useTable &&
+        probeTable(state, key, ply, depth, alpha, beta, pos.halfmoveClock,
+                   ttMove, hasTtMove, ttValue, ttStaticEval, ttPv, hitFlag,
+                   hitValue, &hitDepth)) {
         if (!pvNode) {
             return ttValue;
         }
     }
 
     // Internal Iterative Reductions (IIR).
-    if (depth >= 4 && !hasTtMove && !inCheck) {
+    if (!excludedNode && depth >= 4 && !hasTtMove && !inCheck) {
         --depth;
     }
 
@@ -1672,7 +1716,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
             rawStaticEval = ttStaticEval;
         } else {
             rawStaticEval = leafScore(pos, false, state, ply);
-            if (useTable && hitFlag == TtEmpty && !state.stopped) {
+            if (!excludedNode && useTable && hitFlag == TtEmpty && !state.stopped) {
                 storeTable(state, key, TtEvalOnlyDepth, 0, rawStaticEval,
                            TtUpper, ttPv, NoFastMove);
             }
@@ -1761,6 +1805,116 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         }
     }
 
+    // ProbCut on non-PV nodes: if a good capture beats beta + margin at reduced
+    // depth, cut off early.
+    if (!pvNode && !inCheck && !excludedNode && depth >= 5 &&
+        std::abs(beta) < MateThreshold && std::abs(eval) < MateThreshold) {
+        const int probCutBeta = beta + 200;
+        const bool ttBlocksProbCut =
+            hitFlag != TtEmpty && hitDepth >= depth - 3 &&
+            hitValue < probCutBeta &&
+            (hitFlag == TtUpper || hitFlag == TtExact);
+        if (probCutBeta < MateThreshold && !ttBlocksProbCut) {
+            const int minGain = probCutBeta - eval - 1;
+            MovePicker pcPicker(pos, checkers, state, ply, /*depth=*/0, ttMove,
+                                /*tacticalOnly=*/true);
+            ScoredMove pcMove;
+            while (pcPicker.next(pcMove, minGain)) {
+                const FastMove move = pcMove.move;
+                if (pcMove.isLosing() || !seeGe(pos, move, probCutBeta - eval)) {
+                    continue;
+                }
+                const int to = moveTo(move);
+                const uint8_t movedByte = pos.board[moveFrom(move)];
+                FastUndo undo;
+                pos.makeMoveUnchecked(move, undo, /*updatePawnHash=*/true);
+                if (useTable) {
+                    CHESSGUI_PREFETCH(&state.table[pos.hash & state.tableMask]);
+                }
+                pushLazyNnueMove(move, undo, side, ply, state);
+                state.prevMovedByte[ply] = movedByte;
+                state.prevToSq[ply] = static_cast<int8_t>(to);
+
+                int pcScore = -quiescence(pos, quiescenceDepth, -probCutBeta,
+                                          -probCutBeta + 1, ply + 1, false,
+                                          CheckersUnknown, state);
+                if (pcScore >= probCutBeta && !state.stopped) {
+                    pcScore = -negamax(pos, depth - 4, quiescenceDepth,
+                                       -probCutBeta, -probCutBeta + 1, ply + 1,
+                                       false, !cutNode, CheckersUnknown,
+                                       extensionsUsed, state);
+                }
+                pos.unmakeMove(move, undo);
+                if (state.stopped) {
+                    return 0;
+                }
+                if (pcScore >= probCutBeta) {
+                    if (useTable) {
+                        storeTable(state, key, depth - 3,
+                                   valueToTable(pcScore, ply), rawStaticEval,
+                                   TtLower, ttPv, move);
+                    }
+                    return pcScore;
+                }
+            }
+        }
+    }
+
+    // ProbCut on non-PV nodes: if a good capture beats beta + margin at reduced
+    // depth, cut off early.
+    if (!pvNode && !inCheck && !excludedNode && depth >= 5 &&
+        std::abs(beta) < MateThreshold && std::abs(eval) < MateThreshold) {
+        const int probCutBeta = beta + 200;
+        const bool ttBlocksProbCut =
+            hitFlag != TtEmpty && hitDepth >= depth - 3 &&
+            hitValue < probCutBeta &&
+            (hitFlag == TtUpper || hitFlag == TtExact);
+        if (probCutBeta < MateThreshold && !ttBlocksProbCut) {
+            const int minGain = probCutBeta - eval - 1;
+            MovePicker pcPicker(pos, checkers, state, ply, /*depth=*/0, ttMove,
+                                /*tacticalOnly=*/true);
+            ScoredMove pcMove;
+            while (pcPicker.next(pcMove, minGain)) {
+                const FastMove move = pcMove.move;
+                if (pcMove.isLosing() || !seeGe(pos, move, probCutBeta - eval)) {
+                    continue;
+                }
+                const int to = moveTo(move);
+                const uint8_t movedByte = pos.board[moveFrom(move)];
+                FastUndo undo;
+                pos.makeMoveUnchecked(move, undo, /*updatePawnHash=*/true);
+                if (useTable) {
+                    CHESSGUI_PREFETCH(&state.table[pos.hash & state.tableMask]);
+                }
+                pushLazyNnueMove(move, undo, side, ply, state);
+                state.prevMovedByte[ply] = movedByte;
+                state.prevToSq[ply] = static_cast<int8_t>(to);
+
+                int pcScore = -quiescence(pos, quiescenceDepth, -probCutBeta,
+                                          -probCutBeta + 1, ply + 1, false,
+                                          CheckersUnknown, state);
+                if (pcScore >= probCutBeta && !state.stopped) {
+                    pcScore = -negamax(pos, depth - 4, quiescenceDepth,
+                                       -probCutBeta, -probCutBeta + 1, ply + 1,
+                                       false, !cutNode, CheckersUnknown,
+                                       extensionsUsed, state);
+                }
+                pos.unmakeMove(move, undo);
+                if (state.stopped) {
+                    return 0;
+                }
+                if (pcScore >= probCutBeta) {
+                    if (useTable) {
+                        storeTable(state, key, depth - 3,
+                                   valueToTable(pcScore, ply), rawStaticEval,
+                                   TtLower, ttPv, move);
+                    }
+                    return pcScore;
+                }
+            }
+        }
+    }
+
     const int alphaOriginal = alpha;
     int best = -SearchInfinity;
     FastMove bestMove = NoFastMove;
@@ -1776,8 +1930,11 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
                       /*tacticalOnly=*/false);
     ScoredMove sm;
     while (picker.next(sm)) {
-        anyLegal = true;
         const FastMove move = sm.move;
+        if (excludedNode && move == state.excludedMove[ply]) {
+            continue;
+        }
+        anyLegal = true;
         const bool tactical = sm.isTactical();
         const bool losing = sm.isLosing();
         const int from = moveFrom(move);
@@ -1852,6 +2009,43 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
             }
         }
 
+        // Singular Extensions + Multi-Cut + Negative Extensions on the TT move.
+        int singularExtension = 0;
+        bool hasSingularResult = false;
+        if (ply > 0 && move == ttMove && !excludedNode && depth >= 7 &&
+            hitDepth >= depth - 3 && hitFlag != TtEmpty && hitFlag != TtUpper &&
+            std::abs(hitValue) < MateThreshold - 128 &&
+            ply < 2 * state.rootDepth) {
+            const int singularBeta = hitValue - 2 * depth;
+            const int singularDepth = (depth - 1) / 2;
+
+            state.excludedMove[ply] = move;
+            const int singularScore =
+                negamax(pos, singularDepth, quiescenceDepth, singularBeta - 1,
+                        singularBeta, ply, false, cutNode, checkers,
+                        extensionsUsed, state);
+            state.excludedMove[ply] = NoFastMove;
+
+            if (state.stopped) {
+                return 0;
+            }
+            hasSingularResult = true;
+
+            if (singularScore < singularBeta) {
+                singularExtension = 1;
+                if (!pvNode && singularScore < singularBeta - 20 &&
+                    state.doubleExtensions[ply] < MaxDoubleExtensions) {
+                    singularExtension = 2;
+                    state.doubleExtensions[ply] =
+                        static_cast<uint8_t>((ply > 0 ? state.doubleExtensions[ply - 1] : 0) + 1);
+                }
+            } else if (singularBeta >= beta) {
+                return singularBeta;
+            } else if (hitValue >= beta || cutNode) {
+                singularExtension = -1;
+            }
+        }
+
         FastUndo undo;
         pos.makeMoveUnchecked(move, undo, /*updatePawnHash=*/true);
         if (useTable) {
@@ -1866,13 +2060,14 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
                                                    : pos.computeCheckers();
         const bool givesCheck = childCheckers != 0;
 
-        int extension = 0;
-        if (givesCheck && !inCheck && extensionsUsed < MaxCheckExtensions &&
-            ply < 2 * state.rootDepth) {
+        int extension = singularExtension;
+        int nextExt = extensionsUsed;
+        if (!hasSingularResult && givesCheck && !inCheck &&
+            extensionsUsed < MaxCheckExtensions && ply < 2 * state.rootDepth) {
             extension = 1;
+            nextExt = extensionsUsed + 1;
         }
-        const int newDepth = depth - 1 + extension;
-        const int nextExt = extensionsUsed + extension;
+        const int newDepth = std::max(0, depth - 1 + extension);
 
         int reduction = 0;
         if (depth >= 3 && movesSearched >= (pvNode ? 3 : 2) &&
@@ -1910,8 +2105,20 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
                              -alpha - 1, -alpha, ply + 1, false, true,
                              childCheckers, nextExt, state);
             if (reduction > 0 && score > alpha && !state.stopped) {
-                score = -negamax(pos, newDepth, quiescenceDepth, -alpha - 1,
-                                 -alpha, ply + 1, false, !cutNode,
+                // Deeper / shallower LMR re-search based on margin over best.
+                int researchDepth = newDepth;
+                if (best > -MateThreshold && std::abs(best) < MateThreshold &&
+                    std::abs(score) < MateThreshold &&
+                    ply < 2 * state.rootDepth) {
+                    if (score > best + 35 + 2 * newDepth) {
+                        researchDepth = newDepth + 1;
+                    } else if (score < best + newDepth &&
+                               newDepth - 1 > newDepth - reduction) {
+                        researchDepth = newDepth - 1;
+                    }
+                }
+                score = -negamax(pos, researchDepth, quiescenceDepth,
+                                 -alpha - 1, -alpha, ply + 1, false, !cutNode,
                                  childCheckers, nextExt, state);
             }
             if (pvNode && score > alpha && score < beta && !state.stopped) {
@@ -1933,6 +2140,9 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
             bestMove = move;
             if (score > alpha) {
                 alpha = score;
+                if (pvNode) {
+                    updatePv(state, ply, move);
+                }
                 if (score >= beta) {
                     const int bonus =
                         std::min(1600, 16 * depth * depth + 32 * depth - 16);
@@ -2004,7 +2214,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         return inCheck ? (-MateScore + ply) : 0;
     }
 
-    if (!state.stopped && best > -SearchInfinity) {
+    if (!excludedNode && !state.stopped && best > -SearchInfinity) {
         const int flag = best <= alphaOriginal
                              ? TtUpper
                              : (best >= beta ? TtLower : TtExact);
@@ -2212,6 +2422,7 @@ RootIterationResult searchRootIteration(FastBoard &pos,
     RootIterationResult out;
     const FastColor rootSide = static_cast<FastColor>(pos.sideToMove);
     state.rootDepth = depth;
+    state.pvLength[0] = 0;
 
     for (int i = 0; i < moveCount; ++i) {
         if (state.stopped) {
@@ -2254,6 +2465,9 @@ RootIterationResult searchRootIteration(FastBoard &pos,
             out.move = move;
             if (score > alpha) {
                 alpha = score;
+                if (score < beta) {
+                    updatePv(state, 0, move);
+                }
                 if (score >= beta) {
                     break;
                 }
@@ -2309,6 +2523,29 @@ std::vector<Rules::Move> extractPrincipalVariation(const FastBoard &rootBoard,
         line.push_back(toRulesMove(move));
     }
     return line;
+}
+
+std::vector<Rules::Move> extractPvFromState(const SearchState &state,
+                                            FastMove firstMove,
+                                            const FastBoard &rootBoard,
+                                            TtBucket *table,
+                                            quint64 tableMask) {
+    if (firstMove != NoFastMove && state.pvLength[0] > 0 &&
+        state.pvTable[0][0] == firstMove) {
+        std::vector<Rules::Move> line;
+        line.reserve(static_cast<std::size_t>(state.pvLength[0]));
+        for (int i = 0; i < state.pvLength[0]; ++i) {
+            const FastMove m = state.pvTable[0][i];
+            if (m == NoFastMove) {
+                break;
+            }
+            line.push_back(toRulesMove(m));
+        }
+        if (!line.empty()) {
+            return line;
+        }
+    }
+    return extractPrincipalVariation(rootBoard, firstMove, table, tableMask);
 }
 
 std::vector<quint64> collectPreRootRepetitionKeys(const Rules &rules) {
@@ -2639,6 +2876,8 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
         limits.onIteration(info);
     };
 
+    std::vector<Rules::Move> finalPv;
+
     auto runMainSearch = [&](bool withHelpers) -> std::pair<int, FastMove> {
         FastBoard mainBoard = rootSnapshot;
         FastMove mainMoves[MaxMoves];
@@ -2717,6 +2956,8 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                 bestMove = rootRes.move;
                 completedAny = true;
                 result.depth = iteration;
+                finalPv = extractPvFromState(mainState, bestMove, rootSnapshot,
+                                             table, tableMask);
 
                 if (table != nullptr) {
                     storeTable(mainState, rootSnapshot.hash, iteration,
@@ -2725,14 +2966,11 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                 }
 
                 if (limits.onIteration) {
-                    const std::vector<Rules::Move> pv =
-                        extractPrincipalVariation(rootSnapshot, bestMove, table,
-                                                  tableMask);
                     const qint64 totalNodes =
                         static_cast<qint64>(mainState.nodes) +
                         helperNodes.load(std::memory_order_relaxed);
-                    reportIteration(iteration, mainState.seldepth, 1, best, pv,
-                                    totalNodes);
+                    reportIteration(iteration, mainState.seldepth, 1, best,
+                                    finalPv, totalNodes);
                 }
 
                 if (bestMove == prevBestMove) {
@@ -2803,8 +3041,8 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                     candidates[static_cast<std::size_t>(pvIdx)] = {
                         pvRes.move,
                         pvRes.score,
-                        extractPrincipalVariation(rootSnapshot, pvRes.move,
-                                                  table, tableMask)};
+                        extractPvFromState(mainState, pvRes.move, rootSnapshot,
+                                           table, tableMask)};
                 }
 
                 if (iterAborted) {
@@ -2825,6 +3063,7 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                     completedAny ? (prevBestScore - candidates[0].score) : 0;
                 best = candidates[0].score;
                 bestMove = candidates[0].move;
+                finalPv = candidates[0].pv;
                 completedAny = true;
                 result.depth = iteration;
 
@@ -2988,7 +3227,10 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
     if (finalMove != NoFastMove) {
         result.bestMove = toRulesMove(finalMove);
         result.principalVariation =
-            extractPrincipalVariation(rootBoard, finalMove, table, tableMask);
+            !finalPv.empty()
+                ? std::move(finalPv)
+                : extractPrincipalVariation(rootBoard, finalMove, table,
+                                            tableMask);
     }
     return result;
 }
