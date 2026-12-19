@@ -583,7 +583,6 @@ bool probeTable(const SearchState &state, quint64 key, int ply, int depth,
                 bool &hasBestMove, int &value, int &staticEval, bool &ttPv,
                 int &hitFlag, int &hitValue, int *hitDepth = nullptr) {
     staticEval = TtNoEval;
-    ttPv = false;
     hitFlag = TtEmpty;
     hitValue = 0;
     if (hitDepth != nullptr) {
@@ -613,7 +612,7 @@ bool probeTable(const SearchState &state, quint64 key, int ply, int depth,
             hasBestMove = true;
         }
         staticEval = unpackStaticEval(data);
-        ttPv = unpackTtPv(data);
+        ttPv = ttPv || unpackTtPv(data);
         const int storedDepth = unpackDepth(data);
         if (storedDepth <= TtEvalOnlyDepth) {
             return false;
@@ -683,8 +682,8 @@ void storeTable(SearchState &state, quint64 key, int depth, int score,
 
             const bool shouldOverwriteScore =
                 (depth > TtEvalOnlyDepth || storedDepth <= TtEvalOnlyDepth) &&
-                (flag == TtExact || storedGen != state.ttGen ||
-                 depth >= storedDepth - 1);
+                (storedGen != state.ttGen || depth >= storedDepth - 1 ||
+                 (flag == TtExact && depth >= storedDepth - 3));
             const int finalScore =
                 shouldOverwriteScore ? score : unpackScore(storedData);
             const int finalDepth =
@@ -695,10 +694,12 @@ void storeTable(SearchState &state, quint64 key, int depth, int score,
             const uint64_t newData =
                 packEntry(finalScore, evalToStore, finalDepth, finalFlag,
                           pvToStore, state.ttGen, moveToStore);
-            bucket.data[i].store(newData, std::memory_order_relaxed);
-            bucket.key16[i].store(
-                static_cast<uint16_t>(tag ^ ttDataFold16(newData)),
-                std::memory_order_relaxed);
+            if (newData != storedData) {
+                bucket.data[i].store(newData, std::memory_order_relaxed);
+                bucket.key16[i].store(
+                    static_cast<uint16_t>(tag ^ ttDataFold16(newData)),
+                    std::memory_order_relaxed);
+            }
             return;
         }
 
@@ -1568,6 +1569,7 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
         }
     }
 
+    const int alphaOriginal = alpha;
     int best = -SearchInfinity;
     int rawStaticEval = TtNoEval;
     int correctedStaticEval = TtNoEval;
@@ -1579,9 +1581,10 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
         }
         correctedStaticEval = applyPawnCorrection(state, pos, rawStaticEval);
         int standPat = correctedStaticEval;
-        if (hitFlag == TtExact ||
-            (hitFlag == TtLower && hitValue > standPat) ||
-            (hitFlag == TtUpper && hitValue < standPat)) {
+        if (!pvNode && pos.halfmoveClock < 90 &&
+            (hitFlag == TtExact ||
+             (hitFlag == TtLower && hitValue > standPat) ||
+             (hitFlag == TtUpper && hitValue < standPat))) {
             standPat = hitValue;
         }
         if (standPat >= beta) {
@@ -1601,7 +1604,6 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
                                      : (-MateScore + ply);
     }
 
-    const int alphaOriginal = alpha;
     FastMove bestMove = NoFastMove;
     bool anyLegal = false;
 
@@ -1615,12 +1617,16 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
         }
 
         anyLegal = true;
+        const int to = moveTo(move);
+        const uint8_t movedByte = pos.board[moveFrom(move)];
         FastUndo undo;
         pos.makeMoveUnchecked(move, undo, /*updatePawnHash=*/true);
         if (useTable) {
             CHESSGUI_PREFETCH(&state.table[pos.hash & state.tableMask]);
         }
         pushLazyNnueMove(move, undo, side, ply, state);
+        state.prevMovedByte[ply] = movedByte;
+        state.prevToSq[ply] = static_cast<int8_t>(to);
         const int score = -quiescence(pos, depth - 1, -beta, -alpha, ply + 1,
                                       pvNode, CheckersUnknown, state);
         pos.unmakeMove(move, undo);
@@ -1744,9 +1750,10 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         correctedStaticEval = applyPawnCorrection(state, pos, rawStaticEval);
         state.staticEvals[ply] = correctedStaticEval;
         eval = correctedStaticEval;
-        if (hitFlag == TtExact ||
-            (hitFlag == TtLower && hitValue > eval) ||
-            (hitFlag == TtUpper && hitValue < eval)) {
+        if (pos.halfmoveClock < 90 &&
+            (hitFlag == TtExact ||
+             (hitFlag == TtLower && hitValue > eval) ||
+             (hitFlag == TtUpper && hitValue < eval))) {
             eval = hitValue;
         }
         if (ply >= 2 && state.staticEvals[ply - 2] != TtNoEval) {
@@ -1821,61 +1828,6 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
             }
             if (verifyScore >= beta) {
                 return safeScore;
-            }
-        }
-    }
-
-    // ProbCut on non-PV nodes: if a good capture beats beta + margin at reduced
-    // depth, cut off early.
-    if (!pvNode && !inCheck && !excludedNode && depth >= 5 &&
-        std::abs(beta) < MateThreshold && std::abs(eval) < MateThreshold) {
-        const int probCutBeta = beta + 200;
-        const bool ttBlocksProbCut =
-            hitFlag != TtEmpty && hitDepth >= depth - 3 &&
-            hitValue < probCutBeta &&
-            (hitFlag == TtUpper || hitFlag == TtExact);
-        if (probCutBeta < MateThreshold && !ttBlocksProbCut) {
-            const int minGain = probCutBeta - eval - 1;
-            MovePicker pcPicker(pos, checkers, state, ply, /*depth=*/0, ttMove,
-                                /*tacticalOnly=*/true);
-            ScoredMove pcMove;
-            while (pcPicker.next(pcMove, minGain)) {
-                const FastMove move = pcMove.move;
-                if (pcMove.isLosing() || !seeGe(pos, move, probCutBeta - eval)) {
-                    continue;
-                }
-                const int to = moveTo(move);
-                const uint8_t movedByte = pos.board[moveFrom(move)];
-                FastUndo undo;
-                pos.makeMoveUnchecked(move, undo, /*updatePawnHash=*/true);
-                if (useTable) {
-                    CHESSGUI_PREFETCH(&state.table[pos.hash & state.tableMask]);
-                }
-                pushLazyNnueMove(move, undo, side, ply, state);
-                state.prevMovedByte[ply] = movedByte;
-                state.prevToSq[ply] = static_cast<int8_t>(to);
-
-                int pcScore = -quiescence(pos, quiescenceDepth, -probCutBeta,
-                                          -probCutBeta + 1, ply + 1, false,
-                                          CheckersUnknown, state);
-                if (pcScore >= probCutBeta && !state.stopped) {
-                    pcScore = -negamax(pos, depth - 4, quiescenceDepth,
-                                       -probCutBeta, -probCutBeta + 1, ply + 1,
-                                       false, !cutNode, CheckersUnknown,
-                                       extensionsUsed, state);
-                }
-                pos.unmakeMove(move, undo);
-                if (state.stopped) {
-                    return 0;
-                }
-                if (pcScore >= probCutBeta) {
-                    if (useTable) {
-                        storeTable(state, key, depth - 3,
-                                   valueToTable(pcScore, ply), rawStaticEval,
-                                   TtLower, ttPv, move);
-                    }
-                    return pcScore;
-                }
             }
         }
     }
@@ -2238,15 +2190,17 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         const int flag = best <= alphaOriginal
                              ? TtUpper
                              : (best >= beta ? TtLower : TtExact);
+        const FastMove ttMoveToStore =
+            (flag == TtUpper) ? NoFastMove : bestMove;
         if (!inCheck &&
-            (bestMove == NoFastMove || !isTacticalMove(pos, bestMove)) &&
+            (ttMoveToStore == NoFastMove || !isTacticalMove(pos, ttMoveToStore)) &&
             !(flag == TtLower && best <= correctedStaticEval) &&
             !(flag == TtUpper && best >= correctedStaticEval)) {
             updatePawnCorrection(state, pos, depth, best, rawStaticEval);
         }
         if (useTable) {
             storeTable(state, key, depth, valueToTable(best, ply), rawStaticEval,
-                       flag, ttPv, bestMove);
+                       flag, ttPv, ttMoveToStore);
         }
     }
     return best;
@@ -2520,10 +2474,12 @@ RootIterationResult searchRootWithAspiration(FastBoard &pos,
     }
 
     RootIterationResult res;
+    FastMove retryFrontMove =
+        (swapToFrontMove != nullptr) ? *swapToFrontMove : NoFastMove;
     while (true) {
-        if (swapToFrontMove != nullptr && *swapToFrontMove != NoFastMove) {
+        if (retryFrontMove != NoFastMove) {
             for (int i = 0; i < moveCount; ++i) {
-                if (orderedMoves[i] == *swapToFrontMove) {
+                if (orderedMoves[i] == retryFrontMove) {
                     std::swap(orderedMoves[0], orderedMoves[i]);
                     break;
                 }
@@ -2536,6 +2492,11 @@ RootIterationResult searchRootWithAspiration(FastBoard &pos,
             return res;
         }
         if (res.score <= alpha && alpha > -SearchInfinity) {
+            if (std::abs(res.score) >= MateThreshold) {
+                alpha = -SearchInfinity;
+                beta = SearchInfinity;
+                continue;
+            }
             beta = (alpha + beta) / 2;
             alpha = std::max(res.score - delta, -SearchInfinity);
             delta += delta / 2 + 1;
@@ -2546,6 +2507,14 @@ RootIterationResult searchRootWithAspiration(FastBoard &pos,
             continue;
         }
         if (res.score >= beta && beta < SearchInfinity) {
+            if (res.move != NoFastMove) {
+                retryFrontMove = res.move;
+            }
+            if (std::abs(res.score) >= MateThreshold) {
+                alpha = -SearchInfinity;
+                beta = SearchInfinity;
+                continue;
+            }
             beta = std::min(res.score + delta, SearchInfinity);
             delta += delta / 2 + 1;
             if (delta >= 500) {

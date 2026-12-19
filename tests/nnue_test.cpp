@@ -306,6 +306,36 @@ void NnueTest::testLoadAndEvaluateReferencePositions() {
     qDebug() << "SF16 NNUE Black up a queen cp:" << blackQueenCp;
     QVERIFY2(blackQueenCp < -600,
              qPrintable(QStringLiteral("Unexpected blackUpQueen cp: %1").arg(blackQueenCp)));
+
+    // Guard against king-bucket mirroring and OutputScale scaling regressions
+    // (which can cancel out on the starting position while corrupting openings
+    // and endgames).
+    auto evalFen = [&net](const char *fen) {
+        Rules r;
+        if (!r.loadFen(QString::fromLatin1(fen))) {
+            qFatal("Invalid FEN in NnueTest: %s", fen);
+        }
+        return net.evaluateRules(r);
+    };
+    const int after1e4 = evalFen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1");
+    const int after1g4 = evalFen("rnbqkbnr/pppppppp/8/8/6P1/8/PPPPPP1P/RNBQKBNR b KQkq - 0 1");
+    const int bongcloud = evalFen("rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPPKPPP/RNBQ1BNR b kq - 1 2");
+    const int kpkWin = evalFen("3k4/8/4K3/4P3/8/8/8/8 w - - 0 1");
+    const int kpkDraw = evalFen("8/8/8/4k3/8/4K3/4P3/8 w - - 0 1");
+    const int wrongBishop = evalFen("7k/8/8/8/8/8/7P/5B1K w - - 0 1");
+
+    QVERIFY2(after1e4 > after1g4 + 50,
+             qPrintable(QStringLiteral("1.e4 (%1) should far outperform 1.g4 (%2)")
+                            .arg(after1e4).arg(after1g4)));
+    QVERIFY2(bongcloud < -80,
+             qPrintable(QStringLiteral("1.e4 e5 2.Ke2 should be bad for White: %1").arg(bongcloud)));
+    QVERIFY2(kpkWin > 500,
+             qPrintable(QStringLiteral("Winning KPK endgame should score > +500: %1").arg(kpkWin)));
+    QVERIFY2(std::abs(kpkDraw) < 80,
+             qPrintable(QStringLiteral("Drawn KPK endgame should score near 0: %1").arg(kpkDraw)));
+    QVERIFY2(std::abs(wrongBishop) < 100,
+             qPrintable(QStringLiteral("Wrong-colored bishop + rook pawn should be drawn: %1")
+                            .arg(wrongBishop)));
 }
 
 void NnueTest::testColorSymmetry() {

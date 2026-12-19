@@ -1622,10 +1622,13 @@ int seeValueFast(const FastBoard &pos, FastMove move) {
             : (enPassant ? seePieceValue(Pawn) : 0);
 
     FastPiece landingPt = moverPt;
+    int promoGain = 0;
     if (const FastPiece promo = movePromo(move); promo != NoPiece) {
         landingPt = promo;
+        promoGain = seePieceValue(promo) - seePieceValue(Pawn);
     } else if (moverPt == Pawn && ((to >> 3) == 0 || (to >> 3) == 7)) {
         landingPt = Queen;
+        promoGain = seePieceValue(Queen) - seePieceValue(Pawn);
     }
 
     Bitboard occ = pos.occupancy() ^ squareBB(from);
@@ -1652,7 +1655,7 @@ int seeValueFast(const FastBoard &pos, FastMove move) {
 
     constexpr int MaxSeePlies = 32;
     int gain[MaxSeePlies + 1] = {};
-    gain[0] = victimValue;
+    gain[0] = victimValue + promoGain;
     int onSquareValue = seePieceValue(landingPt);
     int depth = 0;
     FastColor side = oppositeColor(us);

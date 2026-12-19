@@ -130,12 +130,13 @@ struct ByteReader {
 };
 
 // King bucket lookup for a vertically oriented Stockfish square (a1=0..h8=63).
-// Files a..d mirror h..e so each of the 8 ranks has 4 buckets (32 total).
+// Matches Stockfish 16 HalfKAv2_hm::KingBuckets:
+//   rank 8 (a8..d8, h8..e8) -> 0..3, ..., rank 1 (a1..d1, h1..e1) -> 28..31.
 constexpr int kingBucketForSfSquare(int orientedKingSfSq) {
     const int rank = orientedKingSfSq >> 3;
     const int file = orientedKingSfSq & 7;
-    const int mirroredFile = file < 4 ? (3 - file) : (file - 4);
-    return rank * 4 + mirroredFile;
+    const int mirroredFile = file < 4 ? file : (7 - file);
+    return (7 - rank) * 4 + mirroredFile;
 }
 
 // Branchless 8-bit NNZ lookup table: for each 8-bit non-zero mask, stores the
@@ -321,7 +322,7 @@ std::int32_t forwardNetworkScalar(const std::int16_t *stmVal,
     for (int i = 0; i < L3; ++i) {
         fc2Out += static_cast<std::int32_t>(ac2[i]) * fc2Weight[i];
     }
-    return (fc2Out + fwdOut) / OutputScale;
+    return fc2Out + fwdOut;
 }
 
 #if defined(NNUE_X86_64)
@@ -657,7 +658,7 @@ NNUE_TARGET_AVX512_VNNI std::int32_t forwardNetworkAvx512Vnni(
     s = _mm_hadd_epi32(s, s);
     const std::int32_t fc2Out = fc2Bias + _mm_cvtsi128_si32(s);
 
-    return (fc2Out + fwdOut) / OutputScale;
+    return fc2Out + fwdOut;
 }
 
 NNUE_TARGET_AVX512 std::int32_t forwardNetworkAvx512(
@@ -814,7 +815,7 @@ NNUE_TARGET_AVX512 std::int32_t forwardNetworkAvx512(
     s = _mm_hadd_epi32(s, s);
     const std::int32_t fc2Out = fc2Bias + _mm_cvtsi128_si32(s);
 
-    return (fc2Out + fwdOut) / OutputScale;
+    return fc2Out + fwdOut;
 }
 
 // ---------------------------------------------------------------------------
@@ -1260,7 +1261,7 @@ NNUE_TARGET_AVX2 std::int32_t forwardNetworkAvx2(
     s = _mm_hadd_epi32(s, s);
     const std::int32_t fc2Out = fc2Bias + _mm_cvtsi128_si32(s);
 
-    return (fc2Out + fwdOut) / OutputScale;
+    return fc2Out + fwdOut;
 }
 
 // ---------------------------------------------------------------------------
@@ -1609,7 +1610,7 @@ NNUE_TARGET_SSE41 std::int32_t forwardNetworkSse41(
     s = _mm_hadd_epi32(s, s);
     const std::int32_t fc2Out = fc2Bias + _mm_cvtsi128_si32(s);
 
-    return (fc2Out + fwdOut) / OutputScale;
+    return fc2Out + fwdOut;
 }
 
 enum class SimdArch {
@@ -2033,7 +2034,7 @@ std::int32_t forwardNetworkNeon(
 #endif
     }
     const std::int32_t fc2Out = fc2Bias + vaddvq_s32(sum2);
-    return (fc2Out + fwdOut) / OutputScale;
+    return fc2Out + fwdOut;
 }
 
 #endif
