@@ -92,7 +92,7 @@ BuiltinEngineWorker::SearchConfig BuiltinEngineWorker::configForDifficulty(
         break;
     case ComputerGameSettings::BuiltinDifficulty::Strong: {
         config.maxDepth = 24;
-        config.quiescenceDepth = 8;
+        config.quiescenceDepth = 64;
         const qint64 optimum =
             usableRemaining > 0
                 ? (usableRemaining / 28) + (safeIncrement * 3) / 4

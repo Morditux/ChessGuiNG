@@ -23,7 +23,7 @@
 namespace {
 
 constexpr int MaxAnalysisDepth = 64;
-constexpr int AnalysisQuiescenceDepth = 8;
+constexpr int AnalysisQuiescenceDepth = 64;
 
 struct SearchJob {
     quint64 searchId = 0;

@@ -1813,7 +1813,7 @@ void GameControllerTest::testBuiltinEngineDifficultyConfig() {
     QVERIFY(beginner.maxDepth < intermediate.maxDepth);
     QVERIFY(intermediate.maxDepth < club.maxDepth);
     QVERIFY(club.maxDepth < strong.maxDepth);
-    QVERIFY(strong.quiescenceDepth >= 6);
+    QCOMPARE(strong.quiescenceDepth, 64);
     QVERIFY(strong.softMilliseconds > 0);
     QVERIFY(strong.softMilliseconds <= strong.maxMilliseconds);
 

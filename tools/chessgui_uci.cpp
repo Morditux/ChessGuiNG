@@ -34,7 +34,7 @@
 namespace {
 
 constexpr int MaxDepth = 64;
-constexpr int DefaultQuiescenceDepth = 8;
+constexpr int DefaultQuiescenceDepth = 64;
 
 std::mutex g_outMutex;
 

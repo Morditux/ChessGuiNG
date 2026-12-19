@@ -1567,7 +1567,7 @@ constexpr Bitboard CheckersUnknown = ~Bitboard{0};
 
 int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
                bool pvNode, Bitboard precomputedCheckers,
-               SearchState &state) {
+               SearchState &state, int qply = 0) {
     if (limitsReached(state)) {
         return 0;
     }
@@ -1638,12 +1638,15 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
         if (!inCheck) {
             return best;
         }
-        return pos.hasAnyLegalMove() ? leafScore(pos, true, state, ply)
-                                     : (-MateScore + ply);
+        if (!pos.hasAnyLegalMove()) {
+            return -MateScore + ply;
+        }
+        return applyPawnCorrection(state, pos, leafScore(pos, true, state, ply));
     }
 
     FastMove bestMove = NoFastMove;
     bool anyLegal = false;
+    bool betaCutoff = false;
     const int standPatBaseline = best;
     const bool allowDeltaPruning =
         !inCheck && pos.hasNonPawnMaterial(side) &&
@@ -1673,7 +1676,7 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
         state.prevMovedByte[ply] = movedByte;
         state.prevToSq[ply] = static_cast<int8_t>(to);
         const int score = -quiescence(pos, depth - 1, -beta, -alpha, ply + 1,
-                                      pvNode, CheckersUnknown, state);
+                                      pvNode, CheckersUnknown, state, qply + 1);
         pos.unmakeMove(move, undo);
 
         if (state.stopped) {
@@ -1688,9 +1691,83 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
                     updatePv(state, ply, move);
                 }
                 if (score >= beta) {
+                    betaCutoff = true;
                     break;
                 }
             }
+        }
+    }
+
+    // Search non-losing quiet checks at the first quiescence ply to resolve
+    // forks, discovered checks and mating nets right at the search horizon.
+    if (!betaCutoff && !inCheck && qply == 0 && !state.stopped &&
+        std::abs(alpha) < MateThreshold &&
+        std::abs(standPatBaseline) < MateThreshold &&
+        pos.kingSq[oppositeColor(side)] < 64) {
+        constexpr int MaxQuietChecks = 8;
+        const CheckState qcs{Bitboard{0}, pos.computePinned(Bitboard{0})};
+        FastMove quietRaw[MaxMoves];
+        const int quietCount = pos.generateQuietMoves(quietRaw);
+        int quietChecksSearched = 0;
+
+        auto tryQuietCheck = [&](FastMove move) -> bool {
+            if (!pos.givesCheck(move) || !pos.isLegalMove(move, qcs) ||
+                !seeGe(pos, move, 0)) {
+                return false;
+            }
+            anyLegal = true;
+            ++quietChecksSearched;
+            const int to = moveTo(move);
+            const uint8_t movedByte = pos.board[moveFrom(move)];
+            FastUndo undo;
+            pos.makeMoveUnchecked(move, undo, /*updatePawnHash=*/true);
+            if (useTable) {
+                CHESSGUI_PREFETCH(&state.table[pos.hash & state.tableMask]);
+            }
+            pushLazyNnueMove(move, undo, side, ply, state);
+            state.prevMovedByte[ply] = movedByte;
+            state.prevToSq[ply] = static_cast<int8_t>(to);
+            const int score = -quiescence(pos, depth - 1, -beta, -alpha,
+                                          ply + 1, pvNode, CheckersUnknown,
+                                          state, qply + 1);
+            pos.unmakeMove(move, undo);
+            if (state.stopped) {
+                return true;
+            }
+            if (score > best) {
+                best = score;
+                bestMove = move;
+                if (score > alpha) {
+                    alpha = score;
+                    if (pvNode) {
+                        updatePv(state, ply, move);
+                    }
+                    if (score >= beta) {
+                        betaCutoff = true;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        bool doneQuietChecks = false;
+        if (ttMove != NoFastMove && !isTacticalMove(pos, ttMove) &&
+            pos.isPseudoLegalMove(ttMove)) {
+            doneQuietChecks = tryQuietCheck(ttMove);
+        }
+        for (int i = 0;
+             !doneQuietChecks && i < quietCount &&
+             quietChecksSearched < MaxQuietChecks;
+             ++i) {
+            const FastMove move = quietRaw[i];
+            if (move == ttMove) {
+                continue;
+            }
+            doneQuietChecks = tryQuietCheck(move);
+        }
+        if (state.stopped) {
+            return 0;
         }
     }
 
@@ -2896,6 +2973,75 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
         return result;
     }
 
+    const uint64_t clearEpoch =
+        g_cacheClearEpoch.load(std::memory_order_relaxed);
+
+    TtBucket *table = nullptr;
+    quint64 tableMask = 0;
+    uint8_t ttGen = 0;
+    TranspositionTable::ScopedSearch ttGuard;
+    if (depth >= 2) {
+        ttGuard.acquire(TranspositionTable::instance(), depth, table,
+                        tableMask, ttGen, limits.preserveGeneration);
+    }
+
+    FastMove rootTtMove = NoFastMove;
+    if (table != nullptr) {
+        SearchState probeState;
+        probeState.table = table;
+        probeState.tableMask = tableMask;
+        bool hasMove = false;
+        int dummyVal = 0;
+        int dummyEval = TtNoEval;
+        bool dummyPv = false;
+        int dummyFlag = TtEmpty;
+        int dummyHitVal = 0;
+        probeTable(probeState, rootBoard.hash, 0, 0, -SearchInfinity,
+                   SearchInfinity, rootBoard.halfmoveClock, rootTtMove, hasMove,
+                   dummyVal, dummyEval, dummyPv, dummyFlag, dummyHitVal);
+        if (!hasMove) {
+            rootTtMove = NoFastMove;
+        }
+    }
+
+    const WorkerMemory &mem = threadWorkerMemory();
+    const bool useHistories = (mem.seenEpoch == clearEpoch);
+    auto scoreRootMove = [&](FastMove move) -> int {
+        if (rootTtMove != NoFastMove && move == rootTtMove) {
+            return 2'000'000;
+        }
+        const int from = moveFrom(move);
+        const int to = moveTo(move);
+        const uint8_t fromByte = rootBoard.board[from];
+        const uint8_t toByte = rootBoard.board[to];
+        const FastPiece fromPt = pieceByteType(fromByte);
+        const FastPiece toPt = pieceByteType(toByte);
+        const FastPiece promo = movePromo(move);
+        const bool isEp =
+            toByte == 0 && fromPt == Pawn && to == rootBoard.epSquare;
+        const bool isCapture = toByte != 0 || isEp;
+        if (isCapture) {
+            const FastPiece capPt = isEp ? Pawn : toPt;
+            const int targetVal = orderingPieceValue(capPt);
+            const int fromVal = orderingPieceValue(fromPt);
+            const int promoBonus =
+                promo != NoPiece ? orderingPieceValue(promo) : 0;
+            const int capHist =
+                useHistories ? mem.captureHistory[fromByte & 15][to][capPt] : 0;
+            if (targetVal >= fromVal || seeGe(rootBoard, move, 0)) {
+                return 1'000'000 + 16 * targetVal - fromVal + promoBonus +
+                       capHist / 16;
+            }
+            return -200'000 + targetVal - fromVal + capHist / 16;
+        }
+        if (promo != NoPiece) {
+            const int promoBonus = orderingPieceValue(promo);
+            return promo == Queen ? (900'000 + promoBonus)
+                                  : (-250'000 + promoBonus);
+        }
+        return useHistories ? mem.mainHistory[side][from][to] : 0;
+    };
+
     const CheckState rootCs = rootBoard.computeCheckState();
     FastMove pseudoMoves[MaxMoves];
     const int pseudoCount = rootCs.checkers != 0
@@ -2907,8 +3053,7 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
     for (int i = 0; i < pseudoCount; ++i) {
         if (rootBoard.isLegalMove(pseudoMoves[i], rootCs)) {
             legalMoves[moveCount] = pseudoMoves[i];
-            moveScores[moveCount] = legacyMoveOrderingScore(
-                rootBoard, pseudoMoves[i], NoFastMove, NoFastMove, NoFastMove);
+            moveScores[moveCount] = scoreRootMove(pseudoMoves[i]);
             ++moveCount;
         }
     }
@@ -2936,17 +3081,6 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
     const std::shared_ptr<const Nnue::Network> activeNnue =
         limits.useNnue ? Nnue::activeNetwork()
                        : std::shared_ptr<const Nnue::Network>{};
-    const uint64_t clearEpoch =
-        g_cacheClearEpoch.load(std::memory_order_relaxed);
-
-    TtBucket *table = nullptr;
-    quint64 tableMask = 0;
-    uint8_t ttGen = 0;
-    TranspositionTable::ScopedSearch ttGuard;
-    if (depth >= 2) {
-        ttGuard.acquire(TranspositionTable::instance(), depth, table,
-                        tableMask, ttGen, limits.preserveGeneration);
-    }
 
     std::atomic<bool> limitReached{false};
     SearchControl controlStorage;

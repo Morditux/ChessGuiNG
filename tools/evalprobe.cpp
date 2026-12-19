@@ -4,7 +4,7 @@
 //   evalprobe breakdown < positions.txt   per-term breakdown of every position
 //   evalprobe bench [options]             deterministic 36-position engine bench
 //     --depth N        search depth (default: 8)
-//     --qdepth N       quiescence depth (default: 8)
+//     --qdepth N       quiescence depth (default: 64)
 //     --threads N      worker threads (default: 1, strictly deterministic)
 //     --hash MB        transposition table size in MB (default: 32)
 //     --classical      force classical evaluation even if NNUE is available
@@ -77,7 +77,7 @@ void fnvMixString(std::uint64_t &hash, const std::string &s) {
 
 struct BenchOptions {
     int depth = 8;
-    int qdepth = 8;
+    int qdepth = 64;
     int threads = 1;
     int hashMb = 32;
     bool classical = false;
