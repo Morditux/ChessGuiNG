@@ -428,9 +428,45 @@ bool isWrongColouredRookPawnEnding(const FastBoard &pos) {
         if (pawnsOnA == pawnsOnH) {
             continue;
         }
+        const int promoSq =
+            strong == White ? (pawnsOnA ? 0 : 7) : (pawnsOnA ? 56 : 63);
+        const bool promoEven = (squareBB(promoSq) & EvenSquaresMask) != 0;
         const bool bishopEven = (strongBishops & EvenSquaresMask) != 0;
-        if (bishopEven != pawnsOnA) {
+        if (bishopEven == promoEven) {
+            continue;
+        }
+        const int weakKingSq = pos.kingSq[weak];
+        const int strongKingSq = pos.kingSq[strong];
+        if (weakKingSq >= 64 || strongKingSq >= 64) {
+            continue;
+        }
+        const int dist =
+            std::max(std::abs(squareRow(weakKingSq) - squareRow(promoSq)),
+                     std::abs(squareCol(weakKingSq) - squareCol(promoSq)));
+        if (dist <= 1) {
             return true;
+        }
+        if (dist == 2 && pos.sideToMove == weak) {
+            const Bitboard cornerBox =
+                g_attackTables.king[promoSq] | squareBB(promoSq);
+            const Bitboard entrySquares =
+                g_attackTables.king[weakKingSq] & cornerBox;
+            const int bishopSq = std::countr_zero(strongBishops);
+            const Bitboard occWithoutWeakKing =
+                pos.occupancy() & ~squareBB(weakKingSq);
+            const Bitboard strongPawnAttacks =
+                strong == White
+                    ? (((strongPawns & ~FileA) >> 9) |
+                       ((strongPawns & ~FileH) >> 7))
+                    : (((strongPawns & ~FileA) << 7) |
+                       ((strongPawns & ~FileH) << 9));
+            const Bitboard strongAttacks =
+                g_attackTables.king[strongKingSq] |
+                bishopAttacks(bishopSq, occWithoutWeakKing) |
+                strongPawnAttacks;
+            if ((entrySquares & ~strongAttacks) != 0) {
+                return true;
+            }
         }
     }
     return false;

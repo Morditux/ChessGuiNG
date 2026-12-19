@@ -70,6 +70,14 @@ void storeTornTransposition(quint64 key, int depth, int score, int flag,
                             const Rules::Move &otherMove);
 [[nodiscard]] bool probeTranspositionMove(quint64 key, Rules::Move &outMove);
 
+struct NullMoveStats {
+    qint64 totalAttempts = 0;
+    qint64 nestedAttempts = 0;
+    qint64 consecutiveAttempts = 0;
+};
+void resetNullMoveStats(bool enabled);
+[[nodiscard]] NullMoveStats nullMoveStats();
+
 // Taken by the evaluator: drops the transposition table and the evaluation
 // cache, which it must do whenever the weights change because every cached
 // score was computed with the previous ones.

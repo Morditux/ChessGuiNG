@@ -32,6 +32,11 @@ constexpr int MateScore = HeuristicEval::MateScore;
 
 namespace {
 
+std::atomic<bool> g_collectNullMoveStats{false};
+std::atomic<qint64> g_nmpTotalAttempts{0};
+std::atomic<qint64> g_nmpNestedAttempts{0};
+std::atomic<qint64> g_nmpConsecutiveAttempts{0};
+
 constexpr int SearchInfinity = MateScore * 4;
 constexpr int MateThreshold = MateScore - 256;
 constexpr int MaxEvalScore = MateScore - 512;
@@ -467,7 +472,6 @@ struct SearchState {
     int rootDepth = 0;
     int seldepth = 0;
     bool stopped = false;
-    bool nullMove = false;
     int nmpMinPly = 0;
     int rootKeyIndex = 0;
     int lastNullKeyIndex = -1;
@@ -486,7 +490,6 @@ struct SearchState {
         lastTotalNodes = 0;
         seldepth = 0;
         stopped = false;
-        nullMove = false;
         nmpMinPly = 0;
         lastNullKeyIndex = -1;
     }
@@ -1073,6 +1076,9 @@ public:
                     std::swap(moves_[cur_], moves_[best]);
                     ScoredMove sm = moves_[cur_++];
                     if (tacticalOnly_ && sm.gain() <= minGain) {
+                        if (minGain >= 0 && sm.gain() > maxPrunedGain_) {
+                            maxPrunedGain_ = sm.gain();
+                        }
                         continue;
                     }
                     ensurePinned();
@@ -1207,6 +1213,8 @@ public:
         return false;
     }
 
+    int maxPrunedGain() const { return maxPrunedGain_; }
+
 private:
     inline void ensurePinned() {
         if (!pinnedReady_) {
@@ -1293,6 +1301,9 @@ private:
             }
         }
         if (enforceTacticalOnly && gain <= minGain) {
+            if (minGain >= 0 && gain > maxPrunedGain_) {
+                maxPrunedGain_ = gain;
+            }
             return false;
         }
         if (!pos_.isPseudoLegalMove(ttMove_)) {
@@ -1519,6 +1530,7 @@ private:
     int cur_ = 0;
     int end_ = 0;
     int badBegin_ = MaxMoves;
+    int maxPrunedGain_ = -1;
 };
 
 // ---------------------------------------------------------------------------
@@ -1606,11 +1618,18 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
 
     FastMove bestMove = NoFastMove;
     bool anyLegal = false;
+    const int standPatBaseline = best;
+    const bool allowDeltaPruning =
+        !inCheck && pos.hasNonPawnMaterial(side) &&
+        std::abs(standPatBaseline) < MateThreshold;
 
     MovePicker picker(pos, checkers, state, ply, /*depth=*/0, ttMove,
                       /*tacticalOnly=*/!inCheck);
     ScoredMove sm;
-    while (picker.next(sm, inCheck ? -1 : (alpha - best - DeltaPruningMargin))) {
+    while (picker.next(
+        sm, (allowDeltaPruning && std::abs(alpha) < MateThreshold)
+                ? (alpha - standPatBaseline - DeltaPruningMargin)
+                : -1)) {
         const FastMove move = sm.move;
         if (!inCheck && (sm.isLosing() || (move == ttMove && !seeGe(pos, move, 0)))) {
             continue;
@@ -1651,6 +1670,13 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
 
     if (!anyLegal && inCheck) {
         return -MateScore + ply;
+    }
+
+    if (picker.maxPrunedGain() >= 0) {
+        best = std::max(best,
+                        std::min(alpha, standPatBaseline +
+                                            picker.maxPrunedGain() +
+                                            DeltaPruningMargin));
     }
 
     if (useTable && !state.stopped && best > -SearchInfinity) {
@@ -1787,16 +1813,24 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
     }
 
     // Adaptive Null Move Pruning with zugzwang verification.
-    if (!pvNode && !inCheck && !state.nullMove && depth >= 3 &&
-        eval >= beta && std::abs(beta) < MateThreshold &&
+    if (!pvNode && !inCheck && (ply == 0 || state.prevToSq[ply - 1] >= 0) &&
+        depth >= 3 && eval >= beta && std::abs(beta) < MateThreshold &&
         pos.hasNonPawnMaterial(side) && ply >= state.nmpMinPly) {
+        if (g_collectNullMoveStats.load(std::memory_order_relaxed)) {
+            g_nmpTotalAttempts.fetch_add(1, std::memory_order_relaxed);
+            if (state.lastNullKeyIndex >= 0) {
+                g_nmpNestedAttempts.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (ply > 0 && state.prevToSq[ply - 1] < 0) {
+                g_nmpConsecutiveAttempts.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         const int R = 3 + depth / 6 + std::min((eval - beta) / 200, 3);
         const int nextDepth = std::max(0, depth - R);
         FastNullUndo nullUndo;
         pos.makeNullMoveUnchecked(nullUndo);
         pushLazyNnueNullMove(ply, state);
         const int prevLastNull = state.lastNullKeyIndex;
-        state.nullMove = true;
         state.lastNullKeyIndex = state.rootKeyIndex + ply;
         state.prevMovedByte[ply] = 0;
         state.prevToSq[ply] = -1;
@@ -1804,7 +1838,6 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         const int nullScore =
             -negamax(pos, nextDepth, quiescenceDepth, -beta, -beta + 1,
                      ply + 1, false, !cutNode, Bitboard{0}, extensionsUsed, state);
-        state.nullMove = false;
         state.lastNullKeyIndex = prevLastNull;
         pos.unmakeNullMove(nullUndo);
         if (state.stopped) {
@@ -1891,6 +1924,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
     int best = -SearchInfinity;
     FastMove bestMove = NoFastMove;
     bool anyLegal = false;
+    bool quietPruned = false;
     int movesSearched = 0;
     int quietsSearched = 0;
     FastMove searchedQuiets[MaxMoves];
@@ -1943,10 +1977,13 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
                     const int lmpLimit =
                         (3 + depth * depth) / (improving ? 1 : 2);
                     if (quietsSearched >= lmpLimit && !ensureGivesCheck()) {
+                        quietPruned = true;
                         continue;
                     }
                     const int futMargin = 120 + 100 * depth;
                     if (eval + futMargin <= alpha && !ensureGivesCheck()) {
+                        quietPruned = true;
+                        best = std::max(best, eval + futMargin);
                         continue;
                     }
                 }
@@ -1954,11 +1991,13 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
                 if (depth <= 3 && movesSearched >= 2 && state.mem != nullptr &&
                     ensureQuietHistory() < -4000 * depth &&
                     !ensureGivesCheck()) {
+                    quietPruned = true;
                     continue;
                 }
                 // Quiet SEE Pruning at shallow/mid depths (allows tactical sacrifices).
                 if (depth <= 5 && !seeGe(pos, move, -50 * depth * depth) &&
                     !ensureGivesCheck()) {
+                    quietPruned = true;
                     continue;
                 }
             } else if (losing && depth <= 3 &&
@@ -1984,6 +2023,9 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         // Singular Extensions + Multi-Cut + Negative Extensions on the TT move.
         int singularExtension = 0;
         bool hasSingularResult = false;
+        const uint8_t savedDoubleExt =
+            ply < MaxSearchPly ? state.doubleExtensions[ply] : 0;
+        bool modifiedDoubleExt = false;
         if (ply > 0 && move == ttMove && !excludedNode && depth >= 7 &&
             hitDepth >= depth - 3 && hitFlag != TtEmpty && hitFlag != TtUpper &&
             std::abs(hitValue) < MateThreshold - 128 &&
@@ -2010,6 +2052,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
                     singularExtension = 2;
                     state.doubleExtensions[ply] =
                         static_cast<uint8_t>((ply > 0 ? state.doubleExtensions[ply - 1] : 0) + 1);
+                    modifiedDoubleExt = true;
                 }
             } else if (singularBeta >= beta) {
                 return singularBeta;
@@ -2101,6 +2144,9 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         }
 
         pos.unmakeMove(move, undo);
+        if (modifiedDoubleExt && ply < MaxSearchPly) {
+            state.doubleExtensions[ply] = savedDoubleExt;
+        }
         ++movesSearched;
 
         if (state.stopped) {
@@ -2195,7 +2241,8 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         if (!inCheck &&
             (ttMoveToStore == NoFastMove || !isTacticalMove(pos, ttMoveToStore)) &&
             !(flag == TtLower && best <= correctedStaticEval) &&
-            !(flag == TtUpper && best >= correctedStaticEval)) {
+            !(flag == TtUpper && best >= correctedStaticEval) &&
+            !(flag == TtUpper && quietPruned)) {
             updatePawnCorrection(state, pos, depth, best, rawStaticEval);
         }
         if (useTable) {
@@ -2732,6 +2779,19 @@ void clearCaches() {
     g_cacheClearEpoch.fetch_add(1, std::memory_order_relaxed);
     TranspositionTable::instance().clear();
     clearPawnCache();
+}
+
+void resetNullMoveStats(bool enabled) {
+    g_nmpTotalAttempts.store(0, std::memory_order_relaxed);
+    g_nmpNestedAttempts.store(0, std::memory_order_relaxed);
+    g_nmpConsecutiveAttempts.store(0, std::memory_order_relaxed);
+    g_collectNullMoveStats.store(enabled, std::memory_order_release);
+}
+
+NullMoveStats nullMoveStats() {
+    return {g_nmpTotalAttempts.load(std::memory_order_relaxed),
+            g_nmpNestedAttempts.load(std::memory_order_relaxed),
+            g_nmpConsecutiveAttempts.load(std::memory_order_relaxed)};
 }
 
 } // namespace HeuristicSearch

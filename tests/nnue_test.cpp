@@ -704,15 +704,28 @@ void NnueTest::testEndgameGuardsAndRule50DampingInNnueSearch() {
     }
 
     // 2. Wrong-coloured bishop + rook-pawn ending (light-squared Bf1 + h2 pawn,
-    // promotion square h8 is dark) must score 0 even with NNUE active, while
-    // the right-coloured dark-squared Bg1 + h2 pawn stays winning.
+    // promotion square h8 is dark) must score 0 when the defending king holds
+    // the corner, stay winning when the defending king is cut off far away, and
+    // stay winning with the right-coloured dark-squared Bg1 + h2 pawn.
     {
-        Rules wrongBishop;
-        QVERIFY(wrongBishop.loadFen(
+        Rules wrongBishopInCorner;
+        QVERIFY(wrongBishopInCorner.loadFen(
             QStringLiteral("7k/8/8/8/8/8/7P/5B1K w - - 0 1")));
         HeuristicEval::clearSearchCache();
-        const auto wrongRes = HeuristicEval::search(wrongBishop, 0, 0, limits);
-        QCOMPARE(wrongRes.centipawns, 0);
+        const auto wrongCornerRes =
+            HeuristicEval::search(wrongBishopInCorner, 0, 0, limits);
+        QCOMPARE(wrongCornerRes.centipawns, 0);
+
+        Rules wrongBishopFarKing;
+        QVERIFY(wrongBishopFarKing.loadFen(
+            QStringLiteral("8/8/P7/1KB5/8/8/8/7k w - - 0 1")));
+        HeuristicEval::clearSearchCache();
+        const auto wrongFarRes =
+            HeuristicEval::search(wrongBishopFarKing, 0, 0, limits);
+        QVERIFY2(wrongFarRes.centipawns > 300,
+                 qPrintable(QStringLiteral(
+                                "Expected winning score with far defending king, got %1")
+                                .arg(wrongFarRes.centipawns)));
 
         Rules rightBishop;
         QVERIFY(rightBishop.loadFen(
