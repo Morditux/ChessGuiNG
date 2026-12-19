@@ -11,6 +11,8 @@ namespace HeuristicSearch {
 namespace {
 
 constexpr quint64 ZobristPawnBase = 0x9E3779B97F4A7C15ULL;
+constexpr std::array<quint64, 2> ZobristNonPawnBase = {
+    0x517CC1B727220A95ULL, 0xD2B74407B1CE6E93ULL};
 
 // Matches Rules's ZobristTable PRNG sequence bit-for-bit so FastBoard::hash and
 // FastBoard::repetitionHash() align directly with Rules::repetitionHistory().
@@ -454,6 +456,7 @@ FastBoard FastBoard::fromRules(const Rules &rules) {
 void FastBoard::recomputeHashes() {
     hash = 0;
     pawnHash = ZobristPawnBase;
+    nonPawnHash = ZobristNonPawnBase;
     Bitboard occ = occupancy();
     while (occ != 0) {
         const int sq = popLsb(occ);
@@ -464,6 +467,8 @@ void FastBoard::recomputeHashes() {
         hash ^= key;
         if (pt == Pawn) {
             pawnHash ^= key;
+        } else {
+            nonPawnHash[c] ^= key;
         }
     }
     if (sideToMove == Black) {
@@ -1382,6 +1387,7 @@ void FastBoard::makeMoveUnchecked(FastMove move, FastUndo &undo,
     undo.previousHalfmoveClock = halfmoveClock;
     undo.previousHash = hash;
     undo.previousPawnHash = pawnHash;
+    undo.previousNonPawnHash = nonPawnHash;
     undo.previousNonPawnCount = nonPawnCount;
 
     if (epSquare >= 0) {
@@ -1397,8 +1403,12 @@ void FastBoard::makeMoveUnchecked(FastMove move, FastUndo &undo,
     board[from] = 0;
     const quint64 fromKey = FastZobrist.pieces[us][pt][from];
     hash ^= fromKey;
-    if (updatePawnHash && pt == Pawn) {
-        pawnHash ^= fromKey;
+    if (pt == Pawn) {
+        if (updatePawnHash) {
+            pawnHash ^= fromKey;
+        }
+    } else {
+        nonPawnHash[us] ^= fromKey;
     }
 
     const bool isEp = to == epSquare && pt == Pawn;
@@ -1431,8 +1441,11 @@ void FastBoard::makeMoveUnchecked(FastMove move, FastUndo &undo,
             if (updatePawnHash) {
                 pawnHash ^= capKey;
             }
-        } else if (isCountedPiece(capPt)) {
-            --nonPawnCount[them];
+        } else {
+            nonPawnHash[them] ^= capKey;
+            if (isCountedPiece(capPt)) {
+                --nonPawnCount[them];
+            }
         }
     }
 
@@ -1445,8 +1458,10 @@ void FastBoard::makeMoveUnchecked(FastMove move, FastUndo &undo,
         byType[Rook] ^= rookMoveBits;
         board[rookFrom] = 0;
         board[rookTo] = makePieceByte(us, Rook);
-        hash ^= FastZobrist.pieces[us][Rook][rookFrom] ^
-                FastZobrist.pieces[us][Rook][rookTo];
+        const quint64 rookKey = FastZobrist.pieces[us][Rook][rookFrom] ^
+                                FastZobrist.pieces[us][Rook][rookTo];
+        hash ^= rookKey;
+        nonPawnHash[us] ^= rookKey;
     }
 
     FastPiece landPt = pt;
@@ -1471,8 +1486,12 @@ void FastBoard::makeMoveUnchecked(FastMove move, FastUndo &undo,
     board[to] = makePieceByte(us, landPt);
     const quint64 toKey = FastZobrist.pieces[us][landPt][to];
     hash ^= toKey;
-    if (updatePawnHash && landPt == Pawn) {
-        pawnHash ^= toKey;
+    if (landPt == Pawn) {
+        if (updatePawnHash) {
+            pawnHash ^= toKey;
+        }
+    } else {
+        nonPawnHash[us] ^= toKey;
     }
 
     const uint8_t newCastling = castling & CastlingMask[from] & CastlingMask[to];
@@ -1562,6 +1581,7 @@ void FastBoard::unmakeMove(FastMove move, const FastUndo &undo) {
     halfmoveClock = undo.previousHalfmoveClock;
     hash = undo.previousHash;
     pawnHash = undo.previousPawnHash;
+    nonPawnHash = undo.previousNonPawnHash;
     nonPawnCount = undo.previousNonPawnCount;
 }
 
@@ -1597,6 +1617,120 @@ bool FastBoard::hasAnyLegalMove() const {
                                        : generatePseudoLegalMoves(moves);
     for (int i = 0; i < count; ++i) {
         if (isLegalMove(moves[i], cs)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+namespace {
+
+constexpr int CuckooSize = 8192;
+constexpr int CuckooMask = CuckooSize - 1;
+
+constexpr int cuckooH1(quint64 key) {
+    return static_cast<int>(key & CuckooMask);
+}
+
+constexpr int cuckooH2(quint64 key) {
+    return static_cast<int>((key >> 16) & CuckooMask);
+}
+
+struct CuckooTable {
+    std::array<quint64, CuckooSize> keys{};
+    std::array<FastMove, CuckooSize> moves{};
+
+    CuckooTable() {
+        auto pieceAttacks = [](FastPiece pt, int sq) -> Bitboard {
+            switch (pt) {
+            case Knight: return g_attackTables.knight[sq];
+            case Bishop: return bishopAttacks(sq, 0);
+            case Rook:   return rookAttacks(sq, 0);
+            case Queen:  return queenAttacks(sq, 0);
+            case King:   return g_attackTables.king[sq];
+            default:     return 0;
+            }
+        };
+
+        for (int c = 0; c < 2; ++c) {
+            for (int ptIdx = static_cast<int>(Knight);
+                 ptIdx <= static_cast<int>(King); ++ptIdx) {
+                const FastPiece pt = static_cast<FastPiece>(ptIdx);
+                for (int s1 = 0; s1 < 64; ++s1) {
+                    const Bitboard att = pieceAttacks(pt, s1);
+                    for (int s2 = s1 + 1; s2 < 64; ++s2) {
+                        if ((att & squareBB(s2)) == 0) {
+                            continue;
+                        }
+                        quint64 key = FastZobrist.pieces[c][ptIdx][s1] ^
+                                      FastZobrist.pieces[c][ptIdx][s2] ^
+                                      FastZobrist.sideToMove;
+                        FastMove move = makeFastMove(s1, s2);
+                        int slot = cuckooH1(key);
+                        for (int step = 0; step < CuckooSize; ++step) {
+                            std::swap(keys[slot], key);
+                            std::swap(moves[slot], move);
+                            if (move == NoFastMove) {
+                                break;
+                            }
+                            slot = (slot == cuckooH1(key)) ? cuckooH2(key)
+                                                           : cuckooH1(key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+};
+
+const CuckooTable &cuckooTable() {
+    static const CuckooTable table;
+    return table;
+}
+
+} // namespace
+
+bool FastBoard::hasGameCycle(const quint64 *repKeys, int curIdx,
+                             int minIdx) const {
+    const int end = std::min(halfmoveClock, curIdx - minIdx);
+    if (end < 3) {
+        return false;
+    }
+    const CuckooTable &ct = cuckooTable();
+    const quint64 curKey = repetitionHash();
+    const Bitboard occ = occupancy();
+    const Bitboard ourBB = byColor[sideToMove];
+    CheckState cs{};
+    bool csReady = false;
+
+    for (int i = 3; i <= end; i += 2) {
+        const quint64 diff = curKey ^ repKeys[curIdx - i];
+        int j = cuckooH1(diff);
+        if (ct.keys[j] != diff) {
+            j = cuckooH2(diff);
+            if (ct.keys[j] != diff) {
+                continue;
+            }
+        }
+        const FastMove m = ct.moves[j];
+        const int s1 = moveFrom(m);
+        const int s2 = moveTo(m);
+        if ((g_attackTables.betweenBB[s1][s2] & occ) != 0) {
+            continue;
+        }
+        FastMove candidate = NoFastMove;
+        if ((ourBB & squareBB(s1)) != 0 && board[s2] == 0) {
+            candidate = makeFastMove(s1, s2);
+        } else if ((ourBB & squareBB(s2)) != 0 && board[s1] == 0) {
+            candidate = makeFastMove(s2, s1);
+        } else {
+            continue;
+        }
+        if (!csReady) {
+            cs = computeCheckState();
+            csReady = true;
+        }
+        if (isLegalMove(candidate, cs)) {
             return true;
         }
     }

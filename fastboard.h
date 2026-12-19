@@ -254,6 +254,7 @@ struct FastUndo {
     int previousHalfmoveClock = 0;
     quint64 previousHash = 0;
     quint64 previousPawnHash = 0;
+    std::array<quint64, 2> previousNonPawnHash{};
     std::array<int, 2> previousNonPawnCount{};
 };
 
@@ -274,6 +275,7 @@ struct FastBoard {
     std::array<int, 2> nonPawnCount{0, 0};
     quint64 hash = 0;
     quint64 pawnHash = 0;
+    std::array<quint64, 2> nonPawnHash{};
 
     [[nodiscard]] Bitboard occupancy() const {
         return byColor[White] | byColor[Black];
@@ -333,6 +335,12 @@ struct FastBoard {
     void unmakeNullMove(const FastNullUndo &undo);
 
     [[nodiscard]] bool hasAnyLegalMove() const;
+
+    // Detects via an 8192-entry Cuckoo table whether a legal reversible piece
+    // move from the current position immediately repeats a prior key in
+    // `repKeys[minIdx..curIdx]`.
+    [[nodiscard]] bool hasGameCycle(const quint64 *repKeys, int curIdx,
+                                    int minIdx) const;
 };
 
 constexpr std::array<int, 7> SeePieceValues = {0, 100, 320, 330, 500, 900, 20000};

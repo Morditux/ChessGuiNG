@@ -373,13 +373,15 @@ private:
 // Precomputed logarithmic LMR table.
 // ---------------------------------------------------------------------------
 
+constexpr int LmrScale = 1024;
+
 std::array<std::array<int, 64>, 64> buildLmrTable() {
     std::array<std::array<int, 64>, 64> table{};
     for (int d = 1; d < 64; ++d) {
         for (int m = 1; m < 64; ++m) {
             table[d][m] = static_cast<int>(
-                0.75 + std::log(static_cast<double>(d)) *
-                           std::log(static_cast<double>(m)) / 2.25);
+                LmrScale * (0.77 + std::log(static_cast<double>(d)) *
+                                       std::log(static_cast<double>(m)) / 2.36));
         }
     }
     return table;
@@ -403,6 +405,8 @@ constexpr int CorrHistMask = CorrHistSize - 1;
 constexpr int CorrHistScale = 64;
 constexpr int CorrHistMax = 128 * CorrHistScale; // +/-128 cp max correction
 constexpr int CorrHistWeightScale = 512;
+constexpr int PawnHistSize = 512;
+constexpr int PawnHistMask = PawnHistSize - 1;
 constexpr std::array<int, 3> ContHistOffsets = {1, 2, 4};
 
 struct WorkerMemory {
@@ -413,13 +417,19 @@ struct WorkerMemory {
     FastMove counterMoves[16][64]{};
     // Continuation history at plies -1, -2, and -4 (indexed by ContHistOffsets).
     int16_t contHist[3][7][64][7][64]{};
+    int16_t pawnHistory[PawnHistSize][16][64]{};
     int16_t pawnCorrHist[2][CorrHistSize]{};
+    int16_t nonPawnCorrHist[2][2][CorrHistSize]{};
+    int16_t contCorrHist[7][64][7][64]{};
     uint64_t seenEpoch = 0;
 
     void prepareForSearch(int /*targetDepth*/, uint64_t epoch) {
         if (seenEpoch != epoch) {
             std::memset(contHist, 0, sizeof(contHist));
+            std::memset(pawnHistory, 0, sizeof(pawnHistory));
             std::memset(pawnCorrHist, 0, sizeof(pawnCorrHist));
+            std::memset(nonPawnCorrHist, 0, sizeof(nonPawnCorrHist));
+            std::memset(contCorrHist, 0, sizeof(contCorrHist));
             std::memset(mainHistory, 0, sizeof(mainHistory));
             std::memset(captureHistory, 0, sizeof(captureHistory));
             std::memset(counterMoves, 0, sizeof(counterMoves));
@@ -938,34 +948,72 @@ inline int readContinuationHistory(const SearchState &state, int ply,
     return sum;
 }
 
-inline int applyPawnCorrection(const SearchState &state, const FastBoard &pos,
-                               int rawStaticEval) {
-    if (state.mem == nullptr || std::abs(rawStaticEval) >= MateThreshold) {
-        return rawStaticEval;
-    }
-    const std::size_t idx = static_cast<std::size_t>(pos.pawnHash & CorrHistMask);
-    const int corr =
-        state.mem->pawnCorrHist[pos.sideToMove][idx] / CorrHistScale;
-    return std::clamp(rawStaticEval + corr, -MaxEvalScore, MaxEvalScore);
-}
-
-inline void updatePawnCorrection(SearchState &state, const FastBoard &pos,
-                                 int depth, int bestScore, int rawStaticEval) {
-    if (state.mem == nullptr || std::abs(bestScore) >= MateThreshold ||
-        std::abs(rawStaticEval) >= MateThreshold) {
-        return;
-    }
-    const std::size_t idx = static_cast<std::size_t>(pos.pawnHash & CorrHistMask);
-    int16_t &entry = state.mem->pawnCorrHist[pos.sideToMove][idx];
-    const int weight = std::min(1 + depth * depth, 128);
-    const int target =
-        std::clamp(bestScore - rawStaticEval, -128, 128) * CorrHistScale;
+inline void updateCorrEntry(int16_t &entry, int weight, int target) {
     const int updated =
         (static_cast<int>(entry) * (CorrHistWeightScale - weight) +
          target * weight) /
         CorrHistWeightScale;
     entry = static_cast<int16_t>(
         std::clamp(updated, -CorrHistMax, CorrHistMax));
+}
+
+inline int applyCorrection(const SearchState &state, const FastBoard &pos,
+                           int ply, int rawStaticEval) {
+    if (state.mem == nullptr || std::abs(rawStaticEval) >= MateThreshold) {
+        return rawStaticEval;
+    }
+    const int stm = pos.sideToMove;
+    const int pawnC =
+        state.mem->pawnCorrHist[stm]
+                               [static_cast<std::size_t>(pos.pawnHash & CorrHistMask)];
+    const int npWhiteC =
+        state.mem->nonPawnCorrHist[stm][White]
+                                  [static_cast<std::size_t>(pos.nonPawnHash[White] & CorrHistMask)];
+    const int npBlackC =
+        state.mem->nonPawnCorrHist[stm][Black]
+                                  [static_cast<std::size_t>(pos.nonPawnHash[Black] & CorrHistMask)];
+    int contC = 0;
+    if (ply >= 2 && state.prevToSq[ply - 1] >= 0 && state.prevToSq[ply - 2] >= 0) {
+        const int p1 = static_cast<int>(pieceByteType(state.prevMovedByte[ply - 1]));
+        const int t1 = state.prevToSq[ply - 1];
+        const int p2 = static_cast<int>(pieceByteType(state.prevMovedByte[ply - 2]));
+        const int t2 = state.prevToSq[ply - 2];
+        contC = state.mem->contCorrHist[p2][t2][p1][t1];
+    }
+    const int blended = (2 * pawnC + npWhiteC + npBlackC + contC) / (5 * CorrHistScale);
+    const int corr = std::clamp(blended, -128, 128);
+    return std::clamp(rawStaticEval + corr, -MaxEvalScore, MaxEvalScore);
+}
+
+inline void updateCorrection(SearchState &state, const FastBoard &pos, int ply,
+                             int depth, int bestScore, int rawStaticEval) {
+    if (state.mem == nullptr || std::abs(bestScore) >= MateThreshold ||
+        std::abs(rawStaticEval) >= MateThreshold) {
+        return;
+    }
+    const int stm = pos.sideToMove;
+    const int weight = std::min(1 + depth * depth, 128);
+    const int target =
+        std::clamp(bestScore - rawStaticEval, -128, 128) * CorrHistScale;
+    updateCorrEntry(
+        state.mem->pawnCorrHist[stm]
+                               [static_cast<std::size_t>(pos.pawnHash & CorrHistMask)],
+        weight, target);
+    updateCorrEntry(
+        state.mem->nonPawnCorrHist[stm][White]
+                                  [static_cast<std::size_t>(pos.nonPawnHash[White] & CorrHistMask)],
+        weight, target);
+    updateCorrEntry(
+        state.mem->nonPawnCorrHist[stm][Black]
+                                  [static_cast<std::size_t>(pos.nonPawnHash[Black] & CorrHistMask)],
+        weight, target);
+    if (ply >= 2 && state.prevToSq[ply - 1] >= 0 && state.prevToSq[ply - 2] >= 0) {
+        const int p1 = static_cast<int>(pieceByteType(state.prevMovedByte[ply - 1]));
+        const int t1 = state.prevToSq[ply - 1];
+        const int p2 = static_cast<int>(pieceByteType(state.prevMovedByte[ply - 2]));
+        const int t2 = state.prevToSq[ply - 2];
+        updateCorrEntry(state.mem->contCorrHist[p2][t2][p1][t1], weight, target);
+    }
 }
 
 constexpr uint16_t FlagTactical = 1u << 12;
@@ -1415,6 +1463,11 @@ private:
         const FastColor us = static_cast<FastColor>(pos_.sideToMove);
         const auto *mainHTable =
             state_.mem != nullptr ? state_.mem->mainHistory[us] : nullptr;
+        const int16_t (*pawnHTable)[64] =
+            state_.mem != nullptr
+                ? state_.mem->pawnHistory[static_cast<std::size_t>(
+                      pos_.pawnHash & PawnHistMask)]
+                : nullptr;
         const int16_t (*ch0)[64] = nullptr;
         const int16_t (*ch1)[64] = nullptr;
         const int16_t (*ch2)[64] = nullptr;
@@ -1448,8 +1501,12 @@ private:
             }
             const int from = moveFrom(m);
             const int to = moveTo(m);
-            const int pt = static_cast<int>(pieceByteType(pos_.board[from]));
+            const uint8_t fromByte = pos_.board[from];
+            const int pt = static_cast<int>(pieceByteType(fromByte));
             int score = mainHTable != nullptr ? mainHTable[from][to] : 0;
+            if (pawnHTable != nullptr) {
+                score += pawnHTable[fromByte & 15][to] / 2;
+            }
             if (ch0 != nullptr) {
                 score += ch0[pt][to];
             }
@@ -1617,7 +1674,7 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
         } else {
             rawStaticEval = leafScore(pos, false, state, ply);
         }
-        correctedStaticEval = applyPawnCorrection(state, pos, rawStaticEval);
+        correctedStaticEval = applyCorrection(state, pos, ply, rawStaticEval);
         int standPat = correctedStaticEval;
         if (!pvNode && pos.halfmoveClock < 90 &&
             (hitFlag == TtExact ||
@@ -1641,7 +1698,7 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
         if (!pos.hasAnyLegalMove()) {
             return -MateScore + ply;
         }
-        return applyPawnCorrection(state, pos, leafScore(pos, true, state, ply));
+        return applyCorrection(state, pos, ply, leafScore(pos, true, state, ply));
     }
 
     FastMove bestMove = NoFastMove;
@@ -1827,6 +1884,12 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         return 0;
     }
 
+    const bool upcomingRep =
+        !excludedNode && !pvNode && !inCheck && alpha < 0 &&
+        pos.halfmoveClock >= 3 &&
+        pos.hasGameCycle(state.repKeys, state.rootKeyIndex + ply,
+                         std::max(0, state.lastNullKeyIndex + 1));
+
     // Mate distance pruning.
     alpha = std::max(alpha, -MateScore + ply);
     beta = std::min(beta, MateScore - ply - 1);
@@ -1876,7 +1939,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
                            TtUpper, ttPv, NoFastMove);
             }
         }
-        correctedStaticEval = applyPawnCorrection(state, pos, rawStaticEval);
+        correctedStaticEval = applyCorrection(state, pos, ply, rawStaticEval);
         state.staticEvals[ply] = correctedStaticEval;
         eval = correctedStaticEval;
         if (pos.halfmoveClock < 90 &&
@@ -1891,16 +1954,17 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
     }
 
     // Reverse Futility Pruning (Static Null Move Pruning).
-    if (!pvNode && !inCheck && depth <= 6 && std::abs(beta) < MateThreshold &&
-        std::abs(eval) < MateThreshold) {
+    if (!pvNode && !inCheck && !upcomingRep && depth <= 6 &&
+        std::abs(beta) < MateThreshold && std::abs(eval) < MateThreshold) {
         const int rfpMargin = (improving ? 65 : 85) * depth;
         if (eval - rfpMargin >= beta) {
-            return eval;
+            return (eval + beta) / 2;
         }
     }
 
     // Razoring.
-    if (!pvNode && !inCheck && depth <= 2 && std::abs(alpha) < MateThreshold &&
+    if (!pvNode && !inCheck && !upcomingRep && depth <= 2 &&
+        std::abs(alpha) < MateThreshold &&
         std::popcount(pos.occupancy()) > 6) {
         const int razorMargin = 300 + 250 * depth;
         if (eval + razorMargin <= alpha) {
@@ -1916,7 +1980,8 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
     }
 
     // Adaptive Null Move Pruning with zugzwang verification.
-    if (!pvNode && !inCheck && (ply == 0 || state.prevToSq[ply - 1] >= 0) &&
+    if (!pvNode && !inCheck && !upcomingRep &&
+        (ply == 0 || state.prevToSq[ply - 1] >= 0) &&
         depth >= 3 && eval >= beta && std::abs(beta) < MateThreshold &&
         pos.hasNonPawnMaterial(side) && ply >= state.nmpMinPly) {
         if (g_collectNullMoveStats.load(std::memory_order_relaxed)) {
@@ -1970,7 +2035,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
 
     // ProbCut on non-PV nodes: if a good capture beats beta + margin at reduced
     // depth, cut off early.
-    if (!pvNode && !inCheck && !excludedNode && depth >= 5 &&
+    if (!pvNode && !inCheck && !upcomingRep && !excludedNode && depth >= 5 &&
         std::abs(beta) < MateThreshold && std::abs(eval) < MateThreshold) {
         const int probCutBeta = beta + 200;
         const bool ttBlocksProbCut =
@@ -2024,6 +2089,14 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
     }
 
     const int alphaOriginal = alpha;
+    const bool ttCapture =
+        ttMove != NoFastMove && isTacticalMove(pos, ttMove);
+    const int corrMag =
+        (!inCheck && rawStaticEval != TtNoEval && correctedStaticEval != TtNoEval)
+            ? std::abs(correctedStaticEval - rawStaticEval)
+            : 0;
+    const std::size_t pawnHistIdx =
+        static_cast<std::size_t>(pos.pawnHash & PawnHistMask);
     int best = -SearchInfinity;
     FastMove bestMove = NoFastMove;
     bool anyLegal = false;
@@ -2055,8 +2128,10 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         bool quietHistoryLoaded = false;
         auto ensureQuietHistory = [&]() {
             if (!quietHistoryLoaded && !tactical && state.mem != nullptr) {
-                quietHistory = state.mem->mainHistory[side][from][to] +
-                               readContinuationHistory(state, ply, movedPt, to);
+                quietHistory =
+                    state.mem->mainHistory[side][from][to] +
+                    readContinuationHistory(state, ply, movedPt, to) +
+                    state.mem->pawnHistory[pawnHistIdx][movedByte & 15][to] / 2;
                 quietHistoryLoaded = true;
             }
             return quietHistory;
@@ -2097,17 +2172,31 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
                     quietPruned = true;
                     continue;
                 }
-                // Quiet SEE Pruning at shallow/mid depths (allows tactical sacrifices).
-                if (depth <= 5 && !seeGe(pos, move, -50 * depth * depth) &&
-                    !ensureGivesCheck()) {
-                    quietPruned = true;
+                // Quiet SEE Pruning modulated by quiet history.
+                if (depth <= 5) {
+                    const int qSeeThresh =
+                        -50 * depth * depth -
+                        (state.mem != nullptr
+                             ? std::clamp(ensureQuietHistory() / 64, -200, 200)
+                             : 0);
+                    if (!seeGe(pos, move, qSeeThresh) && !ensureGivesCheck()) {
+                        quietPruned = true;
+                        continue;
+                    }
+                }
+            } else if (losing && depth <= 3) {
+                const FastPiece capPt =
+                    pos.board[to] != 0 ? pieceByteType(pos.board[to]) : Pawn;
+                const int capHist =
+                    state.mem != nullptr
+                        ? state.mem->captureHistory[movedByte & 15][to][capPt]
+                        : 0;
+                const int cSeeThresh =
+                    -80 * depth * depth - std::clamp(capHist / 64, -200, 200);
+                // SEE pruning of losing captures modulated by capture history.
+                if (!seeGe(pos, move, cSeeThresh) && !ensureGivesCheck()) {
                     continue;
                 }
-            } else if (losing && depth <= 3 &&
-                       !seeGe(pos, move, -80 * depth * depth) &&
-                       !ensureGivesCheck()) {
-                // SEE pruning of losing captures at shallow depths.
-                continue;
             }
         }
 
@@ -2159,7 +2248,9 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
                 }
             } else if (singularBeta >= beta) {
                 return singularBeta;
-            } else if (hitValue >= beta || cutNode) {
+            } else if (!pvNode && hitValue >= beta) {
+                singularExtension = -2;
+            } else if (cutNode) {
                 singularExtension = -1;
             }
         }
@@ -2190,27 +2281,33 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         int reduction = 0;
         if (depth >= 3 && movesSearched >= (pvNode ? 3 : 2) &&
             (!tactical || losing)) {
-            reduction = LmrTable[std::min(depth, 63)][std::min(movesSearched + 1, 63)];
+            int r = LmrTable[std::min(depth, 63)][std::min(movesSearched + 1, 63)];
             if (pvNode || ttPv) {
-                --reduction;
+                r -= LmrScale;
             }
             if (cutNode && !ttPv) {
-                ++reduction;
+                r += LmrScale;
             }
             if (!improving) {
-                ++reduction;
+                r += 768;
             }
             if (givesCheck || inCheck) {
-                --reduction;
+                r -= LmrScale;
+            }
+            if (ttCapture && !tactical) {
+                r += 640;
             }
             if (ply < MaxSearchPly &&
                 (move == state.killers[ply][0] || move == state.killers[ply][1])) {
-                --reduction;
+                r -= LmrScale;
+            }
+            if (corrMag > 40) {
+                r -= std::min(512, (corrMag - 40) * 6);
             }
             if (!tactical && state.mem != nullptr) {
-                reduction -= std::clamp(ensureQuietHistory() / 8192, -2, 2);
+                r -= std::clamp(ensureQuietHistory() / 8, -2048, 2048);
             }
-            reduction = std::clamp(reduction, 0, std::max(0, newDepth - 1));
+            reduction = std::clamp(r / LmrScale, 0, std::max(0, newDepth - 1));
         }
 
         int score = 0;
@@ -2238,6 +2335,15 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
                 score = -negamax(pos, researchDepth, quiescenceDepth,
                                  -alpha - 1, -alpha, ply + 1, false, !cutNode,
                                  childCheckers, nextExt, state);
+                if (!tactical && state.mem != nullptr && !state.stopped) {
+                    const int lmrBonus = std::min(400, 32 * depth);
+                    const int delta = score > alpha ? lmrBonus : -lmrBonus;
+                    updateGravity(state.mem->mainHistory[side][from][to], delta);
+                    updateGravityI16(
+                        state.mem->pawnHistory[pawnHistIdx][movedByte & 15][to],
+                        delta);
+                    updateContinuationHistory(state, ply, movedByte, to, delta);
+                }
             }
             if (pvNode && score > alpha && score < beta && !state.stopped) {
                 score = -negamax(pos, newDepth, quiescenceDepth, -beta, -alpha,
@@ -2279,17 +2385,24 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
                             }
                             updateGravity(state.mem->mainHistory[side][from][to],
                                           bonus);
+                            updateGravityI16(
+                                state.mem->pawnHistory[pawnHistIdx][movedByte & 15][to],
+                                bonus);
                             updateContinuationHistory(state, ply, movedByte, to,
                                                       bonus);
                             for (int q = 0; q < searchedQuietCount - 1; ++q) {
                                 const FastMove qm = searchedQuiets[q];
+                                const int qFrom = moveFrom(qm);
+                                const int qTo = moveTo(qm);
+                                const uint8_t qFromByte = pos.board[qFrom];
                                 updateGravity(
-                                    state.mem->mainHistory[side][moveFrom(qm)]
-                                                          [moveTo(qm)],
+                                    state.mem->mainHistory[side][qFrom][qTo],
+                                    -bonus);
+                                updateGravityI16(
+                                    state.mem->pawnHistory[pawnHistIdx][qFromByte & 15][qTo],
                                     -bonus);
                                 updateContinuationHistory(
-                                    state, ply, pos.board[moveFrom(qm)],
-                                    moveTo(qm), -bonus);
+                                    state, ply, qFromByte, qTo, -bonus);
                             }
                             for (int c = 0; c < searchedCaptureCount; ++c) {
                                 const FastMove cm = searchedCaptures[c];
@@ -2346,7 +2459,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
             !(flag == TtLower && best <= correctedStaticEval) &&
             !(flag == TtUpper && best >= correctedStaticEval) &&
             !(flag == TtUpper && quietPruned)) {
-            updatePawnCorrection(state, pos, depth, best, rawStaticEval);
+            updateCorrection(state, pos, ply, depth, best, rawStaticEval);
         }
         if (useTable) {
             storeTable(state, key, depth, valueToTable(best, ply), rawStaticEval,
