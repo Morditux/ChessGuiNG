@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -25,9 +26,18 @@ constexpr int MateScore = HeuristicEval::MateScore;
 constexpr int MaxPhase = 24;
 constexpr int ScaleNormal = 64;
 
-// The active weights, published through HeuristicEval::params().
+// The active weights, published through HeuristicEval::params() and guarded
+// by activeParamsMutex. Search and evaluation calls bind a thread-local copy
+// via ScopedEvalParamsSnapshot so concurrent setParams() calls never race.
+std::mutex activeParamsMutex;
 HeuristicEval::EvalParams activeParams;
-const HeuristicEval::EvalParams &P = activeParams;
+thread_local const HeuristicEval::EvalParams *t_paramsSnapshot = nullptr;
+
+inline const HeuristicEval::EvalParams &currentEvalParams() {
+    return t_paramsSnapshot != nullptr ? *t_paramsSnapshot : activeParams;
+}
+
+#define P (currentEvalParams())
 
 struct TaperedScore {
     int middleGame = 0;
@@ -1569,15 +1579,31 @@ bool hasAnyLegalMove(const Rules &rules) {
     return FastBoard::fromRules(rules).hasAnyLegalMove();
 }
 
+HeuristicEval::EvalParams snapshotEvalParams() {
+    std::lock_guard<std::mutex> lock(activeParamsMutex);
+    return activeParams;
+}
+
+ScopedEvalParamsSnapshot::ScopedEvalParamsSnapshot(
+    const HeuristicEval::EvalParams &snapshot)
+    : prev_(t_paramsSnapshot) {
+    t_paramsSnapshot = &snapshot;
+}
+
+ScopedEvalParamsSnapshot::~ScopedEvalParamsSnapshot() {
+    t_paramsSnapshot = prev_;
+}
+
 } // namespace HeuristicSearch
 
 int HeuristicEval::pieceValue(Rules::PieceType type) {
+    std::lock_guard<std::mutex> lock(activeParamsMutex);
     switch (type) {
-    case Rules::PieceType::Pawn:   return P.pawnValue;
-    case Rules::PieceType::Knight: return P.knightValue;
-    case Rules::PieceType::Bishop: return P.bishopValue;
-    case Rules::PieceType::Rook:   return P.rookValue;
-    case Rules::PieceType::Queen:  return P.queenValue;
+    case Rules::PieceType::Pawn:   return activeParams.pawnValue;
+    case Rules::PieceType::Knight: return activeParams.knightValue;
+    case Rules::PieceType::Bishop: return activeParams.bishopValue;
+    case Rules::PieceType::Rook:   return activeParams.rookValue;
+    case Rules::PieceType::Queen:  return activeParams.queenValue;
     case Rules::PieceType::King:
     case Rules::PieceType::None:   return 0;
     }
@@ -1589,12 +1615,18 @@ const HeuristicEval::EvalParams &HeuristicEval::params() {
 }
 
 void HeuristicEval::setParams(const EvalParams &params) {
-    activeParams = params;
+    {
+        std::lock_guard<std::mutex> lock(activeParamsMutex);
+        activeParams = params;
+    }
     HeuristicSearch::clearCaches();
 }
 
 void HeuristicEval::resetParams() {
-    activeParams = EvalParams{};
+    {
+        std::lock_guard<std::mutex> lock(activeParamsMutex);
+        activeParams = EvalParams{};
+    }
     HeuristicSearch::clearCaches();
 }
 
@@ -1618,6 +1650,8 @@ HeuristicEval::EvalBreakdown HeuristicEval::evaluateBreakdown(const Rules &rules
         return breakdown;
     }
 
+    const HeuristicEval::EvalParams paramsSnap = snapshotEvalParams();
+    const ScopedEvalParamsSnapshot paramsGuard(paramsSnap);
     evaluateBoard(pos, inCheck, &breakdown);
     breakdown.total =
         std::clamp(breakdown.total, -MateScore + 1, MateScore - 1);

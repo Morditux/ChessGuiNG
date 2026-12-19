@@ -103,6 +103,7 @@ std::string formatInfoLine(const HeuristicEval::IterationInfo &info) {
                                    : info.nodes * 1000;
     oss << " nodes " << info.nodes
         << " nps " << nps
+        << " hashfull " << info.hashfull
         << " time " << elapsed;
     if (!info.principalVariation.empty()) {
         oss << " pv";
@@ -197,16 +198,14 @@ public:
         } else if (cmd == "ponderhit") {
             if (activePonder_) {
                 activePonder_ = false;
-                if (pendingPonderHardMs_ > 0) {
-                    const qint64 deadlineNs =
+                if (ponderHitTimeNs_ != nullptr) {
+                    const qint64 nowNs =
                         std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            (std::chrono::steady_clock::now() +
-                             std::chrono::milliseconds(pendingPonderHardMs_))
-                                .time_since_epoch())
+                            std::chrono::steady_clock::now().time_since_epoch())
                             .count();
-                    ponderStopAtNs_.store(deadlineNs, std::memory_order_relaxed);
+                    ponderHitTimeNs_->store(nowNs, std::memory_order_release);
                 }
-                pendingPonderHardMs_ = 0;
+                ponderHitFlag_.store(true, std::memory_order_release);
             }
         } else if (cmd == "stop") {
             stopAndJoin();
@@ -240,9 +239,10 @@ public:
 
 private:
     void stopAndJoin() {
-        stopFlag_.store(true, std::memory_order_relaxed);
+        stopFlag_.store(true, std::memory_order_release);
+        ponderHitFlag_.store(true, std::memory_order_release);
         activePonder_ = false;
-        pendingPonderHardMs_ = 0;
+        ponderHitTimeNs_.reset();
         if (searchThread_.joinable()) {
             searchThread_.join();
         }
@@ -292,18 +292,23 @@ private:
             multiPv_ = std::clamp(std::atoi(value.c_str()), 1, 8);
         } else if (lname == "use nnue") {
             const std::string lv = toLowerAscii(value);
-            useNnue_ = (lv == "true" || lv == "1");
+            const bool enabled = (lv == "true" || lv == "1");
+            if (useNnue_ != enabled) {
+                useNnue_ = enabled;
+                HeuristicEval::clearSearchCache();
+            }
         } else if (lname == "evalfile") {
             if (value.empty() || toLowerAscii(value) == "<empty>") {
                 nnuePath_.clear();
                 const QString def = Nnue::findDefaultNetworkPath();
-                if (!def.isEmpty()) {
-                    Nnue::loadActiveNetwork(def);
+                if (!def.isEmpty() && Nnue::loadActiveNetwork(def)) {
+                    HeuristicEval::clearSearchCache();
                 }
             } else {
                 QString err;
                 if (Nnue::loadActiveNetwork(QString::fromStdString(value), &err)) {
                     nnuePath_ = value;
+                    HeuristicEval::clearSearchCache();
                 } else {
                     emitLine(std::string("info string Failed to load EvalFile: ") +
                              err.toStdString());
@@ -368,6 +373,7 @@ private:
         qint64 binc = 0;
         int movesToGo = 0;
         bool hasClock = false;
+        bool infinite = false;
         bool ponder = false;
 
         for (std::size_t i = 1; i < tokens.size(); ++i) {
@@ -393,6 +399,7 @@ private:
             } else if (tok == "ponder") {
                 ponder = true;
             } else if (tok == "infinite") {
+                infinite = true;
                 maxDepth = MaxDepth;
             }
         }
@@ -425,18 +432,29 @@ private:
         const int multiPv = multiPv_;
         const bool useNnue = useNnue_;
 
-        stopFlag_.store(false, std::memory_order_relaxed);
-        ponderStopAtNs_.store(0, std::memory_order_relaxed);
+        stopFlag_.store(false, std::memory_order_release);
+        ponderHitFlag_.store(false, std::memory_order_release);
+        auto ponderHitTimeNs = std::make_shared<std::atomic<qint64>>(0);
+        ponderHitTimeNs_ = ponderHitTimeNs;
         activePonder_ = ponder;
-        pendingPonderHardMs_ = ponder ? hardMs : 0;
         const int searchSoftMs = ponder ? 0 : softMs;
         const int searchHardMs = ponder ? 0 : hardMs;
         searchThread_ = std::thread([this, posSnapshot, maxDepth, maxNodes,
-                                     searchSoftMs, searchHardMs, threads, multiPv,
-                                     useNnue]() {
+                                     searchSoftMs, searchHardMs, softMs, hardMs,
+                                     infinite, ponder, ponderHitTimeNs, threads,
+                                     multiPv, useNnue]() {
+            auto waitForStopOrPonderHit = [this, infinite, ponder]() {
+                while ((infinite || ponder) &&
+                       !stopFlag_.load(std::memory_order_acquire) &&
+                       !ponderHitFlag_.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+            };
+
             const Rules::Color sideToMove = posSnapshot.currentPlayer();
             if (posSnapshot.isCheckmate(sideToMove)) {
                 emitLine("info depth 0 score mate 0");
+                waitForStopOrPonderHit();
                 emitLine("bestmove 0000");
                 return;
             }
@@ -445,6 +463,7 @@ private:
                 posSnapshot.isFiftyMoveRule() ||
                 posSnapshot.isThreefoldRepetition()) {
                 emitLine("info depth 0 score cp 0");
+                waitForStopOrPonderHit();
                 emitLine("bestmove 0000");
                 return;
             }
@@ -453,24 +472,17 @@ private:
             limits.maxNodes = maxNodes;
             limits.softMilliseconds = searchSoftMs;
             limits.maxMilliseconds = searchHardMs;
+            if (ponder) {
+                limits.ponderHitTimeNs = ponderHitTimeNs;
+                limits.ponderSoftMilliseconds = softMs;
+                limits.ponderMaxMilliseconds = hardMs;
+            }
             limits.maxThreads = threads;
             limits.singleThreaded = (threads == 1);
             limits.multiPv = multiPv;
             limits.useNnue = useNnue;
             limits.shouldStop = [this]() {
-                if (stopFlag_.load(std::memory_order_relaxed)) {
-                    return true;
-                }
-                const qint64 deadlineNs =
-                    ponderStopAtNs_.load(std::memory_order_relaxed);
-                if (deadlineNs > 0) {
-                    const qint64 nowNs =
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch())
-                            .count();
-                    return nowNs >= deadlineNs;
-                }
-                return false;
+                return stopFlag_.load(std::memory_order_relaxed);
             };
             limits.onIteration =
                 [](const HeuristicEval::IterationInfo &info) {
@@ -500,10 +512,12 @@ private:
             }
 
             if (!bestMove.has_value()) {
+                waitForStopOrPonderHit();
                 emitLine("bestmove 0000");
                 return;
             }
 
+            waitForStopOrPonderHit();
             std::string line =
                 "bestmove " +
                 UciParser::toUciMove(bestMove->from, bestMove->to,
@@ -527,8 +541,8 @@ private:
     bool useNnue_ = false;
     std::string nnuePath_;
     std::atomic<bool> stopFlag_{false};
-    std::atomic<qint64> ponderStopAtNs_{0};
-    int pendingPonderHardMs_ = 0;
+    std::atomic<bool> ponderHitFlag_{false};
+    std::shared_ptr<std::atomic<qint64>> ponderHitTimeNs_;
     bool activePonder_ = false;
     std::thread searchThread_;
 };

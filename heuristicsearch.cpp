@@ -15,6 +15,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <tuple>
 #include <vector>
 #if defined(__linux__)
 #include <sys/mman.h>
@@ -237,8 +238,9 @@ public:
 
         void acquire(TranspositionTable &table, int depth,
                      TtBucket *&outBuckets, quint64 &outMask,
-                     uint8_t &outGeneration) {
-            table.snapshotForSearch(depth, outBuckets, outMask, outGeneration);
+                     uint8_t &outGeneration, bool preserveGeneration = false) {
+            table.snapshotForSearch(depth, outBuckets, outMask, outGeneration,
+                                    preserveGeneration);
             table_ = &table;
         }
 
@@ -260,7 +262,8 @@ public:
     }
 
     void snapshotForSearch(int depth, TtBucket *&outBuckets, quint64 &outMask,
-                           uint8_t &outGeneration) {
+                           uint8_t &outGeneration,
+                           bool preserveGeneration = false) {
         const std::size_t desiredBuckets = desiredBucketCount(depth);
         std::lock_guard<std::mutex> lock(mutex_);
         activeSearches_.fetch_add(1, std::memory_order_acq_rel);
@@ -271,7 +274,9 @@ public:
             bucketCount_ = desiredBuckets;
             bucketMask_ = static_cast<quint64>(desiredBuckets - 1);
         }
-        generation_.fetch_add(1, std::memory_order_relaxed);
+        if (!preserveGeneration) {
+            generation_.fetch_add(1, std::memory_order_relaxed);
+        }
         outBuckets = buckets_.get();
         outMask = bucketMask_;
         outGeneration = generation_.load(std::memory_order_relaxed);
@@ -290,7 +295,11 @@ public:
 
     void clear() {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (buckets_ != nullptr && bucketCount_ > 0) {
+        if (activeSearches_.load(std::memory_order_acquire) > 0) {
+            retireCurrentLocked();
+            bucketCount_ = 0;
+            bucketMask_ = 0;
+        } else if (buckets_ != nullptr && bucketCount_ > 0) {
             std::memset(static_cast<void *>(buckets_.get()), 0,
                         bucketCount_ * sizeof(TtBucket));
         }
@@ -553,9 +562,26 @@ bool limitsReached(SearchState &state) {
         return false;
     }
 
+    bool ponderTimedOut = false;
+    if (limits != nullptr && limits->ponderHitTimeNs != nullptr &&
+        limits->ponderMaxMilliseconds > 0) {
+        const qint64 hitNs =
+            limits->ponderHitTimeNs->load(std::memory_order_relaxed);
+        if (hitNs > 0) {
+            const qint64 nowNs =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+            ponderTimedOut =
+                nowNs >=
+                hitNs + static_cast<qint64>(limits->ponderMaxMilliseconds) *
+                            1'000'000LL;
+        }
+    }
     const bool timedOut =
-        control->hasDeadline &&
-        std::chrono::steady_clock::now() >= control->deadline;
+        ponderTimedOut ||
+        (control->hasDeadline &&
+         std::chrono::steady_clock::now() >= control->deadline);
     const bool cancelled =
         limits != nullptr && limits->shouldStop && limits->shouldStop();
     if (!timedOut && !cancelled) {
@@ -2257,6 +2283,8 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
 // Thread pool & Lazy SMP root orchestration.
 // ---------------------------------------------------------------------------
 
+constexpr int MaxSearchThreads = 64;
+
 std::atomic<int> searchThreadOverride{0};
 
 int hardwareThreads() {
@@ -2267,15 +2295,38 @@ int hardwareThreads() {
             count = static_cast<unsigned>(requested);
         }
     }
-    return static_cast<int>(std::min(count == 0 ? 1u : count, 16u));
+    return static_cast<int>(
+        std::min(count == 0 ? 1u : count, static_cast<unsigned>(MaxSearchThreads)));
 }
 
 int rootWorkerLimit() {
     const int requested = searchThreadOverride.load(std::memory_order_relaxed);
     if (requested > 0) {
-        return std::min(requested, 16);
+        return std::min(requested, MaxSearchThreads);
     }
     return hardwareThreads();
+}
+
+int computeHashfull(const TtBucket *table, quint64 tableMask, uint8_t currentGen) {
+    if (table == nullptr) {
+        return 0;
+    }
+    const std::size_t bucketCount = static_cast<std::size_t>(tableMask) + 1;
+    const std::size_t sampleBuckets = std::min<std::size_t>(bucketCount, 1000);
+    const uint8_t gen5 = currentGen & 0x1Fu;
+    int used = 0;
+    for (std::size_t b = 0; b < sampleBuckets; ++b) {
+        const TtBucket &bucket = table[b];
+        for (int w = 0; w < TtBucketWays; ++w) {
+            const uint64_t data = bucket.data[w].load(std::memory_order_relaxed);
+            if (data != 0 && unpackFlag(data) != TtEmpty &&
+                unpackGeneration(data) == gen5) {
+                ++used;
+            }
+        }
+    }
+    const int totalSlots = static_cast<int>(sampleBuckets) * TtBucketWays;
+    return totalSlots > 0 ? (used * 1000) / totalSlots : 0;
 }
 
 class SearchPool {
@@ -2286,35 +2337,35 @@ public:
     }
 
     [[nodiscard]] int size() const {
-        return static_cast<int>(threads_.size());
+        return static_cast<int>(threads_.size()) + 1;
     }
 
-    bool tryRun(int jobCount, const std::function<void(int)> &job,
+    bool tryRun(int workerCount, const std::function<void(int)> &job,
                 int waitMs = 50) {
+        const int clampedWorkers = std::clamp(workerCount, 1, MaxSearchThreads);
+        if (clampedWorkers <= 1) {
+            job(0);
+            return true;
+        }
+
         std::unique_lock<std::timed_mutex> serialise(
             runMutex_, std::chrono::milliseconds(waitMs));
         if (!serialise.owns_lock()) {
             return false;
         }
-        if (jobCount <= 0) {
-            return true;
-        }
-        if (size() <= 1) {
-            for (int index = 0; index < jobCount; ++index) {
-                job(index);
-            }
-            return true;
-        }
+        ensureHelpersLocked(clampedWorkers - 1);
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
             job_ = &job;
-            jobCount_ = jobCount;
-            next_ = 0;
-            remaining_ = jobCount;
+            jobCount_ = clampedWorkers;
+            next_ = 1; // Calling thread executes workerId 0 directly.
+            remaining_ = clampedWorkers - 1;
             ++generation_;
         }
         wakeWorkers_.notify_all();
+
+        job(0);
 
         std::unique_lock<std::mutex> lock(mutex_);
         done_.wait(lock, [this] { return remaining_ == 0; });
@@ -2323,9 +2374,13 @@ public:
 
 private:
     SearchPool() {
-        const unsigned count = static_cast<unsigned>(hardwareThreads());
-        threads_.reserve(count);
-        for (unsigned i = 0; i < count; ++i) {
+        const int initialHelpers = std::max(0, hardwareThreads() - 1);
+        ensureHelpersLocked(initialHelpers);
+    }
+
+    void ensureHelpersLocked(int desiredHelpers) {
+        const int capped = std::clamp(desiredHelpers, 0, MaxSearchThreads - 1);
+        while (static_cast<int>(threads_.size()) < capped) {
             threads_.emplace_back([this] { workerLoop(); });
         }
     }
@@ -2809,7 +2864,7 @@ int HeuristicEval::transpositionTableMegabytes() {
 }
 
 void HeuristicEval::setSearchThreads(int threads) {
-    searchThreadOverride.store(threads > 0 ? std::min(threads, 16) : 0,
+    searchThreadOverride.store(threads > 0 ? std::min(threads, MaxSearchThreads) : 0,
                                std::memory_order_relaxed);
 }
 
@@ -2827,6 +2882,9 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                                                   const SearchLimits &limits) {
     SearchResult result;
     const auto searchStart = std::chrono::steady_clock::now();
+
+    const EvalParams paramsSnap = snapshotEvalParams();
+    const ScopedEvalParamsSnapshot paramsGuard(paramsSnap);
 
     FastBoard rootBoard = FastBoard::fromRules(rules);
     const FastColor side = static_cast<FastColor>(rootBoard.sideToMove);
@@ -2887,14 +2945,14 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
     TranspositionTable::ScopedSearch ttGuard;
     if (depth >= 2) {
         ttGuard.acquire(TranspositionTable::instance(), depth, table,
-                        tableMask, ttGen);
+                        tableMask, ttGen, limits.preserveGeneration);
     }
 
     std::atomic<bool> limitReached{false};
     SearchControl controlStorage;
     SearchControl *control = nullptr;
     if (limits.maxNodes > 0 || limits.maxMilliseconds > 0 ||
-        limits.shouldStop) {
+        limits.shouldStop || limits.ponderHitTimeNs != nullptr) {
         controlStorage.limits = &limits;
         controlStorage.limitReached = &limitReached;
         if (limits.maxMilliseconds > 0) {
@@ -2925,12 +2983,12 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
 
     const int effectiveMultiPv = std::clamp(limits.multiPv, 1, std::min(8, moveCount));
     const int threadBudget =
-        limits.maxThreads > 0 ? std::min(limits.maxThreads, 16)
+        limits.maxThreads > 0 ? std::min(limits.maxThreads, MaxSearchThreads)
                               : rootWorkerLimit();
     const int workers =
         (limits.singleThreaded || depth < 4)
             ? 1
-            : std::min(threadBudget, std::min(moveCount, 16));
+            : std::min(threadBudget, MaxSearchThreads);
 
     // Launch Lazy SMP helper threads if running multi-threaded.
     alignas(64) std::atomic<bool> smpStop{false};
@@ -2939,7 +2997,8 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
     SearchControl *helperControl = control;
     if (workers > 1) {
         smpControl.limits = limits.shouldStop || limits.maxNodes > 0 ||
-                                    limits.maxMilliseconds > 0
+                                    limits.maxMilliseconds > 0 ||
+                                    limits.ponderHitTimeNs != nullptr
                                 ? &limits
                                 : nullptr;
         smpControl.limitReached = &smpStop;
@@ -2984,6 +3043,7 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - searchStart)
                 .count());
+        info.hashfull = computeHashfull(table, tableMask, ttGen);
         info.principalVariation = pv;
         limits.onIteration(info);
     };
@@ -2996,7 +3056,7 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
         int completedDepth = 0;
         std::vector<Rules::Move> pv;
     };
-    std::array<WorkerVote, 16> workerVotes{};
+    std::array<WorkerVote, MaxSearchThreads> workerVotes{};
     std::array<std::atomic<int>, MaxSearchPly + 2> depthSearching{};
 
     struct DepthCountGuard {
@@ -3021,7 +3081,10 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                         activeNnue.get(), clearEpoch);
 
         std::unique_ptr<std::array<qint64, 4096>> rootMoveNodes;
-        if (limits.softMilliseconds > 0 && effectiveMultiPv <= 1) {
+        if ((limits.softMilliseconds > 0 ||
+             (limits.ponderHitTimeNs != nullptr &&
+              limits.ponderSoftMilliseconds > 0)) &&
+            effectiveMultiPv <= 1) {
             rootMoveNodes = std::make_unique<std::array<qint64, 4096>>();
             rootMoveNodes->fill(0);
         }
@@ -3081,14 +3144,36 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                     stableCount = 0;
                 }
 
-                if (limits.softMilliseconds > 0) {
-                    if (moveCount == 1) {
-                        break;
-                    }
-                    const double elapsedMs =
+                auto effectiveTimeBudget = [&]() -> std::tuple<int, int, double> {
+                    int softMs = limits.softMilliseconds;
+                    int maxMs = limits.maxMilliseconds;
+                    double elapsedMs =
                         std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - searchStart)
                             .count();
+                    if (limits.ponderHitTimeNs != nullptr &&
+                        limits.ponderSoftMilliseconds > 0) {
+                        const qint64 hitNs =
+                            limits.ponderHitTimeNs->load(std::memory_order_relaxed);
+                        if (hitNs > 0) {
+                            const qint64 nowNs =
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count();
+                            softMs = limits.ponderSoftMilliseconds;
+                            maxMs = limits.ponderMaxMilliseconds;
+                            elapsedMs =
+                                static_cast<double>(nowNs - hitNs) / 1'000'000.0;
+                        }
+                    }
+                    return {softMs, maxMs, elapsedMs};
+                };
+                const auto [activeSoftMs, activeMaxMs, elapsedMs] =
+                    effectiveTimeBudget();
+                if (activeSoftMs > 0) {
+                    if (moveCount == 1) {
+                        break;
+                    }
                     double factor = 1.0;
                     if (iteration >= 5 && mainState.nodes > 0 &&
                         rootMoveNodes != nullptr) {
@@ -3113,10 +3198,10 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                     }
                     factor = std::clamp(factor, 0.45, 2.20);
                     const double softBound =
-                        limits.maxMilliseconds > 0
-                            ? std::min<double>(limits.maxMilliseconds,
-                                               limits.softMilliseconds * factor)
-                            : (limits.softMilliseconds * factor);
+                        activeMaxMs > 0
+                            ? std::min<double>(activeMaxMs,
+                                               activeSoftMs * factor)
+                            : (activeSoftMs * factor);
                     if (elapsedMs >= softBound) {
                         break;
                     }
@@ -3209,16 +3294,32 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                     stableCount = 0;
                 }
 
-                if (limits.softMilliseconds > 0) {
-                    const double elapsedMs =
-                        std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - searchStart)
-                            .count();
+                int activeSoftMs = limits.softMilliseconds;
+                int activeMaxMs = limits.maxMilliseconds;
+                double elapsedMs =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - searchStart)
+                        .count();
+                if (limits.ponderHitTimeNs != nullptr &&
+                    limits.ponderSoftMilliseconds > 0) {
+                    const qint64 hitNs =
+                        limits.ponderHitTimeNs->load(std::memory_order_relaxed);
+                    if (hitNs > 0) {
+                        const qint64 nowNs =
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count();
+                        activeSoftMs = limits.ponderSoftMilliseconds;
+                        activeMaxMs = limits.ponderMaxMilliseconds;
+                        elapsedMs =
+                            static_cast<double>(nowNs - hitNs) / 1'000'000.0;
+                    }
+                }
+                if (activeSoftMs > 0) {
                     const double softBound =
-                        limits.maxMilliseconds > 0
-                            ? std::min<double>(limits.maxMilliseconds,
-                                               limits.softMilliseconds)
-                            : static_cast<double>(limits.softMilliseconds);
+                        activeMaxMs > 0
+                            ? std::min<double>(activeMaxMs, activeSoftMs)
+                            : static_cast<double>(activeSoftMs);
                     if (elapsedMs >= softBound) {
                         break;
                     }
@@ -3255,6 +3356,7 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                 return;
             }
 
+            const ScopedEvalParamsSnapshot helperParamsGuard(paramsSnap);
             FastBoard helperBoard = rootSnapshot;
             FastMove helperMoves[MaxMoves];
             std::memcpy(helperMoves, rootMovesSnapshot,
@@ -3453,7 +3555,7 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                         double weight = 0.0;
                         const WorkerVote *best = nullptr;
                     };
-                    std::array<MoveVoteAccum, 16> accum{};
+                    std::array<MoveVoteAccum, MaxSearchThreads> accum{};
                     int accumCount = 0;
                     for (int w = 0; w < workers; ++w) {
                         const auto &v = workerVotes[static_cast<std::size_t>(w)];
@@ -3549,6 +3651,9 @@ std::vector<HeuristicEval::ScoredRootMove> HeuristicEval::scoreRootMoves(
     const Rules &rules, int depth, int quiescenceDepth,
     const SearchLimits &limits) {
     std::vector<ScoredRootMove> scored;
+
+    const EvalParams paramsSnap = snapshotEvalParams();
+    const ScopedEvalParamsSnapshot paramsGuard(paramsSnap);
 
     FastBoard rootBoard = FastBoard::fromRules(rules);
     const FastColor side = static_cast<FastColor>(rootBoard.sideToMove);

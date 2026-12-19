@@ -35,6 +35,9 @@ void CurveWorker::endRequest(quint64 requestId) {
 
 HeuristicEval::SearchLimits CurveWorker::limitsFor(quint64 requestId) const {
     HeuristicEval::SearchLimits limits;
+    limits.singleThreaded = true;
+    limits.maxThreads = 1;
+    limits.preserveGeneration = true;
     limits.shouldStop = [this, requestId] {
         return stopRequested_.load(std::memory_order_relaxed) ||
                activeRequest_.load(std::memory_order_relaxed) != requestId;
@@ -52,52 +55,52 @@ void CurveWorker::computeCurve(quint64 requestId, const QString &initialFen,
         replay.reset();
     }
 
-    const int total = uciMoves.size() + 1;
     const HeuristicEval::SearchLimits limits = limitsFor(requestId);
-    QVector<double> curve;
-    curve.reserve(total);
-
-    // Scores the current position and publishes the point. A search that was
-    // interrupted reports whatever iteration it had finished, which is not a
-    // value of this position, so nothing is published for it.
-    const auto scorePoint = [&](int ply) {
-        const HeuristicEval::SearchResult result =
-            HeuristicEval::search(replay, depth, quiescenceDepth, limits);
-        if (limits.shouldStop()) {
-            return false;
-        }
-        const double value =
-            HeuristicEval::centipawnsToPercentage(result.centipawns);
-        curve.append(value);
-        emit pointScored(requestId, ply, value);
-        emit progress(requestId, curve.size(), total);
-        return true;
-    };
-
-    if (!scorePoint(0)) {
-        endRequest(requestId);
-        emit cancelled(requestId);
-        return;
-    }
-
+    QVector<Rules> positions;
+    positions.reserve(uciMoves.size() + 1);
+    positions.append(replay);
     for (const QString &uci : uciMoves) {
-        // The position the point belongs to changed, so the request is over:
-        // whoever superseded it is responsible for the curve now.
         if (limits.shouldStop()) {
             endRequest(requestId);
             emit cancelled(requestId);
             return;
         }
-
         const auto move = UciParser::parseMove(uci);
         if (!move.has_value() || !replay.tryMove(*move)) {
             break;
         }
-        if (!scorePoint(curve.size())) {
+        positions.append(replay);
+    }
+
+    const int total = positions.size();
+    QVector<double> curve(total, 50.0);
+    int completed = 0;
+
+    // Walk from the end of the game back to the start so successive plies
+    // reuse subtrees already cached in the transposition table. A search that
+    // was interrupted reports whatever iteration it had finished, which is not
+    // a value of this position, so nothing is published for it.
+    for (int ply = total - 1; ply >= 0; --ply) {
+        if (limits.shouldStop()) {
             endRequest(requestId);
             emit cancelled(requestId);
             return;
         }
+
+        const HeuristicEval::SearchResult result =
+            HeuristicEval::search(positions.at(ply), depth, quiescenceDepth,
+                                  limits);
+        if (limits.shouldStop()) {
+            endRequest(requestId);
+            emit cancelled(requestId);
+            return;
+        }
+        const double value =
+            HeuristicEval::centipawnsToPercentage(result.centipawns);
+        curve[ply] = value;
+        ++completed;
+        emit pointScored(requestId, ply, value);
+        emit progress(requestId, completed, total);
     }
 
     // The search reports a cancellation through its result as well, which is

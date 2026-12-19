@@ -55,10 +55,15 @@ BuiltinEngineWorker::BuiltinEngineWorker(QObject *parent)
 BuiltinEngineWorker::SearchConfig BuiltinEngineWorker::configForDifficulty(
     ComputerGameSettings::BuiltinDifficulty difficulty,
     qint64 remainingMilliseconds,
-    qint64 incrementMilliseconds) {
+    qint64 incrementMilliseconds,
+    qint64 moveOverheadMilliseconds) {
     SearchConfig config;
     const qint64 safeRemaining = std::max<qint64>(0, remainingMilliseconds);
     const qint64 safeIncrement = std::max<qint64>(0, incrementMilliseconds);
+    const qint64 safeOverhead = std::max<qint64>(0, moveOverheadMilliseconds);
+    const qint64 usableRemaining =
+        safeRemaining > 0 ? std::max<qint64>(10, safeRemaining - safeOverhead)
+                          : 0;
 
     switch (difficulty) {
     case ComputerGameSettings::BuiltinDifficulty::Beginner:
@@ -88,11 +93,13 @@ BuiltinEngineWorker::SearchConfig BuiltinEngineWorker::configForDifficulty(
     case ComputerGameSettings::BuiltinDifficulty::Strong: {
         config.maxDepth = 24;
         config.quiescenceDepth = 8;
-        const qint64 optimum = safeRemaining > 0
-                                   ? (safeRemaining / 28) + (safeIncrement * 3) / 4
-                                   : 1200;
+        const qint64 optimum =
+            usableRemaining > 0
+                ? (usableRemaining / 28) + (safeIncrement * 3) / 4
+                : 1200;
         const qint64 maxAllowed =
-            safeRemaining > 0 ? std::max<qint64>(250, safeRemaining / 4) : 60000;
+            usableRemaining > 0 ? std::max<qint64>(250, usableRemaining / 4)
+                                : 60000;
         const qint64 softCap = std::min<qint64>(maxAllowed, 600000);
         config.softMilliseconds =
             static_cast<int>(std::clamp<qint64>(optimum, 100, softCap));
@@ -104,11 +111,12 @@ BuiltinEngineWorker::SearchConfig BuiltinEngineWorker::configForDifficulty(
     }
     }
 
-    // Never spend more than a quarter of the remaining clock on a single move
-    // so the built-in opponent does not flag in low-time situations.
+    // Never spend more than a quarter of the remaining clock (minus move
+    // overhead) on a single move so the built-in opponent does not flag in
+    // low-time situations.
     if (safeRemaining > 0) {
         const int clockCap =
-            static_cast<int>(std::max<qint64>(50, safeRemaining / 4));
+            static_cast<int>(std::max<qint64>(10, usableRemaining / 4));
         config.maxMilliseconds = std::min(config.maxMilliseconds, clockCap);
         config.softMilliseconds =
             std::min(config.softMilliseconds, config.maxMilliseconds);

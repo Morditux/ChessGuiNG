@@ -83,6 +83,21 @@ void resetNullMoveStats(bool enabled);
 // score was computed with the previous ones.
 void clearCaches();
 
+// Thread-safe snapshot of the active EvalParams for concurrent search threads
+// and evaluation calls.
+[[nodiscard]] HeuristicEval::EvalParams snapshotEvalParams();
+
+class ScopedEvalParamsSnapshot {
+public:
+    explicit ScopedEvalParamsSnapshot(const HeuristicEval::EvalParams &snapshot);
+    ScopedEvalParamsSnapshot(const ScopedEvalParamsSnapshot &) = delete;
+    ScopedEvalParamsSnapshot &operator=(const ScopedEvalParamsSnapshot &) = delete;
+    ~ScopedEvalParamsSnapshot();
+
+private:
+    const HeuristicEval::EvalParams *prev_ = nullptr;
+};
+
 } // namespace HeuristicSearch
 
 #endif // CHESSGUI_HEURISTICSEARCH_H

@@ -5,7 +5,9 @@
 #ifndef CHESSGUI_HEURISTIC_EVAL_H
 #define CHESSGUI_HEURISTIC_EVAL_H
 
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -284,6 +286,7 @@ public:
         std::optional<int> mateIn;
         qint64 nodes = 0;
         qint64 elapsedMilliseconds = 0;
+        int hashfull = 0; // Per-mille TT occupancy for the current generation.
         std::vector<Rules::Move> principalVariation;
     };
 
@@ -303,6 +306,16 @@ public:
         // When false, forces the classical evaluator even if an NNUE network
         // is loaded.
         bool useNnue = true;
+        // When true, the search does not increment the TT generation counter
+        // (used by background CurveWorker jobs so they do not age an active
+        // engine analysis).
+        bool preserveGeneration = false;
+        // Optional dynamic ponderhit timestamp (steady_clock ns since epoch).
+        // Once set > 0, ponderSoftMilliseconds (with Node-TM) and
+        // ponderMaxMilliseconds take effect relative to that timestamp.
+        std::shared_ptr<std::atomic<qint64>> ponderHitTimeNs;
+        int ponderSoftMilliseconds = 0;
+        int ponderMaxMilliseconds = 0;
         std::function<bool()> shouldStop;
         std::function<void(const IterationInfo &)> onIteration;
     };

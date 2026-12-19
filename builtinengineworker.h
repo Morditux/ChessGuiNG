@@ -44,7 +44,8 @@ public:
     [[nodiscard]] static SearchConfig configForDifficulty(
         ComputerGameSettings::BuiltinDifficulty difficulty,
         qint64 remainingMilliseconds,
-        qint64 incrementMilliseconds);
+        qint64 incrementMilliseconds,
+        qint64 moveOverheadMilliseconds = 10);
 
     [[nodiscard]] static bool usesOpeningBook(
         ComputerGameSettings::BuiltinDifficulty difficulty);

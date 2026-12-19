@@ -5,7 +5,9 @@
 #include <QTest>
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
+#include <thread>
 
 #include "evalparamfields.h"
 #include "heuristiceval.h"
@@ -299,6 +301,7 @@ private slots:
     void testScoreRootMoves();
     void testNullMovePruningSubtree();
     void testDeltaPruningKeepsPawnEndgameCaptures();
+    void testConcurrentClearAndSetParams();
 };
 
 void HeuristicEvalTest::testInitialPositionIsBalanced() {
@@ -3047,6 +3050,35 @@ void HeuristicEvalTest::testDeltaPruningKeepsPawnEndgameCaptures() {
     QVERIFY2(winRes.centipawns >= 400,
              qPrintable(QStringLiteral("Expected winning KPK capture in qsearch, got %1")
                             .arg(winRes.centipawns)));
+}
+
+void HeuristicEvalTest::testConcurrentClearAndSetParams() {
+    Rules rules;
+    QVERIFY(rules.loadFen(QStringLiteral(
+        "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/2N2N2/PPPP1PPP/R1BQK2R w KQkq - 4 5")));
+
+    std::atomic<bool> done{false};
+    std::thread mutator([&done]() {
+        HeuristicEval::EvalParams modified;
+        for (int i = 0; !done.load(std::memory_order_relaxed); ++i) {
+            modified.pawnValue = 95 + (i % 11);
+            HeuristicEval::setParams(modified);
+            HeuristicEval::clearSearchCache();
+            std::this_thread::yield();
+        }
+    });
+
+    HeuristicEval::SearchLimits limits;
+    limits.useNnue = false;
+    limits.maxThreads = 2;
+    for (int i = 0; i < 4; ++i) {
+        const auto res = HeuristicEval::search(rules, 6, 4, limits);
+        QVERIFY(!res.aborted);
+        QVERIFY(res.bestMove.has_value());
+    }
+    done.store(true, std::memory_order_relaxed);
+    mutator.join();
+    HeuristicEval::resetParams();
 }
 
 QTEST_MAIN(HeuristicEvalTest)

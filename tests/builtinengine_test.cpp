@@ -43,6 +43,7 @@ private slots:
         QVERIFY(optionNames.contains(QStringLiteral("MultiPV")));
         QVERIFY(optionNames.contains(QStringLiteral("Use NNUE")));
         QVERIFY(optionNames.contains(QStringLiteral("EvalFile")));
+        QVERIFY(optionNames.contains(QStringLiteral("Move Overhead")));
         QVERIFY(optionNames.contains(QStringLiteral("Clear Hash")));
 
         engine.stopEngine();
@@ -191,10 +192,12 @@ private slots:
         engine.setOption(QStringLiteral("Threads"), 2);
         engine.setOption(QStringLiteral("Hash"), 16);
         engine.setOption(QStringLiteral("Use NNUE"), QStringLiteral("false"));
+        engine.setOption(QStringLiteral("Move Overhead"), 25);
         engine.setOption(QStringLiteral("Clear Hash"), QVariant());
 
         QCOMPARE(engine.threads(), 2);
         QCOMPARE(engine.hashMegabytes(), 16);
+        QCOMPARE(engine.moveOverheadMs(), 25);
         QCOMPARE(HeuristicEval::transpositionTableMegabytes(), 16);
         QVERIFY(!engine.useNnue());
         QCOMPARE(engine.engineName(), QStringLiteral("ChessGui Engine (Classical)"));
@@ -203,6 +206,7 @@ private slots:
         QCOMPARE(vals.value(QStringLiteral("Threads")), QStringLiteral("2"));
         QCOMPARE(vals.value(QStringLiteral("Hash")), QStringLiteral("16"));
         QCOMPARE(vals.value(QStringLiteral("Use NNUE")), QStringLiteral("false"));
+        QCOMPARE(vals.value(QStringLiteral("Move Overhead")), QStringLiteral("25"));
 
         // Restore default hash size so subsequent tests stay on default.
         engine.setOption(QStringLiteral("Hash"), BuiltinEngine::DefaultHashMegabytes);
@@ -367,14 +371,59 @@ private slots:
         QVERIFY(engine.startEngine());
         QTRY_COMPARE_WITH_TIMEOUT(engine.state(), EngineBackend::State::Ready, 2000);
 
+        // Move Overhead reduces the usable clock budget in Strong mode.
+        const auto noOverhead = BuiltinEngineWorker::configForDifficulty(
+            ComputerGameSettings::BuiltinDifficulty::Strong, 4000, 0, 0);
+        const auto withOverhead = BuiltinEngineWorker::configForDifficulty(
+            ComputerGameSettings::BuiltinDifficulty::Strong, 4000, 0, 1000);
+        QVERIFY(withOverhead.maxMilliseconds < noOverhead.maxMilliseconds);
+
         // Verify go nodes <N> completes cleanly.
         {
             QSignalSpy bestMoveSpy(&engine, &EngineBackend::bestMoveReceived);
+            QSignalSpy logSpy(&engine, &EngineBackend::rawLineReceived);
             engine.sendPosition();
             engine.sendRawCommand(QStringLiteral("go nodes 2000"));
             QTRY_VERIFY_WITH_TIMEOUT(bestMoveSpy.count() >= 1, 5000);
             const QString best = bestMoveSpy.last().at(0).toString();
             QVERIFY(!best.isEmpty() && best != QStringLiteral("(none)"));
+            bool sawHashfull = false;
+            for (const QList<QVariant> &entry : logSpy) {
+                if (entry.at(0).toString().contains(QStringLiteral(" hashfull "))) {
+                    sawHashfull = true;
+                    break;
+                }
+            }
+            QVERIFY(sawHashfull);
+        }
+
+        // Verify go infinite on a terminal position waits for stop before bestmove.
+        {
+            QSignalSpy analysisSpy(&engine, &EngineBackend::analysisUpdated);
+            QSignalSpy bestMoveSpy(&engine, &EngineBackend::bestMoveReceived);
+            engine.sendPosition(QString(), {QStringLiteral("f2f3"), QStringLiteral("e7e5"),
+                                            QStringLiteral("g2g4"), QStringLiteral("d8h4")});
+            engine.sendRawCommand(QStringLiteral("go infinite"));
+            QTRY_VERIFY_WITH_TIMEOUT(analysisSpy.count() >= 1, 2000);
+            QTest::qWait(50);
+            QCOMPARE(bestMoveSpy.count(), 0);
+            engine.sendRawCommand(QStringLiteral("stop"));
+            QTRY_VERIFY_WITH_TIMEOUT(bestMoveSpy.count() >= 1, 2000);
+            QCOMPARE(bestMoveSpy.last().at(0).toString(), QStringLiteral("(none)"));
+        }
+
+        // Verify go ponder on a terminal position waits for ponderhit before bestmove.
+        {
+            QSignalSpy analysisSpy(&engine, &EngineBackend::analysisUpdated);
+            QSignalSpy bestMoveSpy(&engine, &EngineBackend::bestMoveReceived);
+            engine.sendPosition(QStringLiteral("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"));
+            engine.sendRawCommand(QStringLiteral("go ponder wtime 400 btime 400"));
+            QTRY_VERIFY_WITH_TIMEOUT(analysisSpy.count() >= 1, 2000);
+            QTest::qWait(50);
+            QCOMPARE(bestMoveSpy.count(), 0);
+            engine.sendRawCommand(QStringLiteral("ponderhit"));
+            QTRY_VERIFY_WITH_TIMEOUT(bestMoveSpy.count() >= 1, 2000);
+            QCOMPARE(bestMoveSpy.last().at(0).toString(), QStringLiteral("(none)"));
         }
 
         // Verify go ponder keeps running until ponderhit triggers the clock.

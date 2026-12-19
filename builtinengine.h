@@ -33,6 +33,9 @@ public:
     static constexpr int MaxHashMegabytes = 4096;
     static constexpr int MinThreads = 0; // 0 = automatic
     static constexpr int MaxThreads = 16;
+    static constexpr int DefaultMoveOverheadMs = 10;
+    static constexpr int MinMoveOverheadMs = 0;
+    static constexpr int MaxMoveOverheadMs = 5000;
 
     explicit BuiltinEngine(QObject *parent = nullptr);
     ~BuiltinEngine() override;
@@ -53,6 +56,9 @@ public:
 
     void setUseNnue(bool enabled);
     [[nodiscard]] bool useNnue() const;
+
+    void setMoveOverheadMs(int ms);
+    [[nodiscard]] int moveOverheadMs() const;
 
     // Sets a custom NNUE network path (empty string selects the default
     // bundled/detected network). Returns true when the requested network is
@@ -92,8 +98,8 @@ private:
     quint64 sessionId_ = 0;
     quint64 activeSearchId_ = 0;
     std::shared_ptr<std::atomic<bool>> activeCancelFlag_;
-    std::shared_ptr<std::atomic<qint64>> activePonderDeadlineNs_;
-    int pendingPonderMaxMs_ = 0;
+    std::shared_ptr<std::atomic<bool>> activePonderHitFlag_;
+    std::shared_ptr<std::atomic<qint64>> activePonderHitTimeNs_;
     bool activePonder_ = false;
 
     QString currentFen_;
@@ -102,6 +108,7 @@ private:
     int threads_ = 0; // 0 = automatic (follows HeuristicEval::searchThreads())
     int hashMegabytes_ = DefaultHashMegabytes;
     int multiPv_ = 1;
+    int moveOverheadMs_ = DefaultMoveOverheadMs;
     bool useNnue_ = true;
     QString nnuePath_;
 };
