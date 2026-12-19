@@ -29,6 +29,9 @@ public:
     [[nodiscard]] QString errorString() const;
     [[nodiscard]] QList<Entry> moves(const Rules &position) const;
     [[nodiscard]] std::optional<Rules::Move> pickMove(const Rules &position) const;
+    [[nodiscard]] std::optional<Rules::Move> pickWeightedMove(
+        const Rules &position,
+        std::optional<std::uint64_t> seed = std::nullopt) const;
 
 private:
     static constexpr int IndexEntries = 32768;

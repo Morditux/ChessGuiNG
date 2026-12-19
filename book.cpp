@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <random>
 
 namespace {
 
@@ -326,4 +327,47 @@ std::optional<Rules::Move> Book::pickMove(const Rules &position) const {
             });
     }
     return best->move;
+}
+
+std::optional<Rules::Move> Book::pickWeightedMove(
+    const Rules &position, std::optional<std::uint64_t> seed) const {
+    const QList<Entry> candidates = moves(position);
+    if (candidates.isEmpty()) {
+        return std::nullopt;
+    }
+
+    QList<const Entry *> pool;
+    pool.reserve(candidates.size());
+    for (const Entry &candidate : candidates) {
+        if ((candidate.flags & kRejectedFlags) == 0) {
+            pool.append(&candidate);
+        }
+    }
+    if (pool.isEmpty()) {
+        for (const Entry &candidate : candidates) {
+            pool.append(&candidate);
+        }
+    }
+
+    std::uint64_t totalWeight = 0;
+    for (const Entry *entry : std::as_const(pool)) {
+        totalWeight += static_cast<std::uint64_t>(entry->played);
+    }
+
+    std::mt19937_64 rng(seed.has_value() ? *seed : std::random_device{}());
+    if (totalWeight == 0) {
+        std::uniform_int_distribution<qsizetype> dist(0, pool.size() - 1);
+        return pool.at(dist(rng))->move;
+    }
+
+    std::uniform_int_distribution<std::uint64_t> dist(0, totalWeight - 1);
+    const std::uint64_t target = dist(rng);
+    std::uint64_t cumulative = 0;
+    for (const Entry *entry : std::as_const(pool)) {
+        cumulative += static_cast<std::uint64_t>(entry->played);
+        if (target < cumulative) {
+            return entry->move;
+        }
+    }
+    return pool.last()->move;
 }

@@ -694,6 +694,8 @@ void storeTable(SearchState &state, quint64 key, int depth, int score,
 
     int replaceIdx = 0;
     int minPriority = std::numeric_limits<int>::max();
+    int staleEvalIdx = -1;
+    int staleEvalPriority = std::numeric_limits<int>::max();
     bool foundEmptySlot = false;
 
     for (int i = 0; i < TtBucketWays; ++i) {
@@ -742,21 +744,31 @@ void storeTable(SearchState &state, quint64 key, int depth, int score,
             return;
         }
 
+        const int storedDepth = unpackDepth(storedData);
         const int age = (static_cast<int>(state.ttGen) -
                          static_cast<int>(unpackGeneration(storedData))) &
                         31;
-        const int priority = unpackDepth(storedData) - 4 * age +
+        const int priority = storedDepth - 4 * age +
                              (unpackTtPv(storedData) ? 2 : 0) +
                              (slotFlag == TtExact ? 1 : 0);
         if (priority < minPriority) {
             minPriority = priority;
             replaceIdx = i;
         }
+        if (depth <= TtEvalOnlyDepth && age >= 2 && storedDepth <= 0 &&
+            priority < staleEvalPriority) {
+            staleEvalPriority = priority;
+            staleEvalIdx = i;
+        }
     }
 
-    // Never evict a valid searched entry just to cache a bare static eval.
+    // Never evict a valid searched entry just to cache a bare static eval,
+    // except stale shallow entries from an earlier generation (age >= 2).
     if (depth <= TtEvalOnlyDepth && !foundEmptySlot) {
-        return;
+        if (staleEvalIdx < 0) {
+            return;
+        }
+        replaceIdx = staleEvalIdx;
     }
 
     const uint64_t newData =

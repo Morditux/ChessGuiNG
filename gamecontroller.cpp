@@ -11,8 +11,9 @@
 #include "builtinengine.h"
 #include "builtinengineworker.h"
 #include "curveworker.h"
-
+#include "fastboard.h"
 #include "gatewayclient.h"
+#include "nnue.h"
 #include "pgnfile.h"
 #include "uciengine.h"
 #include "uciparser.h"
@@ -1480,17 +1481,81 @@ void GameController::computeStaticCurve() {
         replay.reset();
     }
 
-    const auto curvePoint = [](const Rules &position) {
+    const auto classicalPoint = [](const Rules &position) {
         return HeuristicEval::centipawnsToPercentage(
             static_cast<double>(HeuristicEval::evaluateCentipawns(position)));
     };
-    heuristicCurve_.append(curvePoint(replay));
+
+    const std::shared_ptr<const Nnue::Network> nnue = Nnue::activeNetwork();
+    if (nnue && nnue->isLoaded()) {
+        HeuristicSearch::FastBoard fb =
+            HeuristicSearch::FastBoard::fromRules(replay);
+        auto accs = std::make_unique<std::array<Nnue::Accumulator, 2>>();
+        int cur = 0;
+        nnue->refreshAccumulator(fb, (*accs)[cur]);
+
+        const auto nnuePoint = [&](const Rules &position,
+                                   const HeuristicSearch::FastBoard &board,
+                                   const Nnue::Accumulator &acc) {
+            const auto side =
+                static_cast<HeuristicSearch::FastColor>(board.sideToMove);
+            if (!board.hasAnyLegalMove()) {
+                if (board.isInCheck(side)) {
+                    const int mate = side == HeuristicSearch::White
+                                         ? -HeuristicEval::MateScore
+                                         : HeuristicEval::MateScore;
+                    return HeuristicEval::centipawnsToPercentage(
+                        static_cast<double>(mate));
+                }
+                return HeuristicEval::centipawnsToPercentage(0.0);
+            }
+            if (position.isFiftyMoveRule() || position.isThreefoldRepetition()) {
+                return HeuristicEval::centipawnsToPercentage(0.0);
+            }
+            const int cp = std::clamp(nnue->evaluateFromAccumulator(board, acc),
+                                      -HeuristicEval::MateScore + 1,
+                                      HeuristicEval::MateScore - 1);
+            return HeuristicEval::centipawnsToPercentage(
+                static_cast<double>(cp));
+        };
+
+        heuristicCurve_.append(nnuePoint(replay, fb, (*accs)[cur]));
+        bool fastValid = true;
+        for (const QString &uci : std::as_const(uciMoves_)) {
+            const auto move = UciParser::parseMove(uci);
+            if (!move.has_value() || !replay.tryMove(*move)) {
+                break;
+            }
+            if (fastValid) {
+                const auto movingColor =
+                    static_cast<HeuristicSearch::FastColor>(fb.sideToMove);
+                const HeuristicSearch::FastMove fm =
+                    HeuristicSearch::toFastMove(*move);
+                HeuristicSearch::FastUndo undo;
+                if (fb.makeMove(fm, undo)) {
+                    const Nnue::DirtyUpdate update =
+                        Nnue::buildDirtyUpdate(fm, undo, movingColor);
+                    const int next = cur ^ 1;
+                    nnue->updateAccumulator(fb, (*accs)[cur], update,
+                                            (*accs)[next]);
+                    cur = next;
+                    heuristicCurve_.append(nnuePoint(replay, fb, (*accs)[cur]));
+                    continue;
+                }
+                fastValid = false;
+            }
+            heuristicCurve_.append(classicalPoint(replay));
+        }
+        return;
+    }
+
+    heuristicCurve_.append(classicalPoint(replay));
     for (const QString &uci : std::as_const(uciMoves_)) {
         const auto move = UciParser::parseMove(uci);
         if (!move.has_value() || !replay.tryMove(*move)) {
             break;
         }
-        heuristicCurve_.append(curvePoint(replay));
+        heuristicCurve_.append(classicalPoint(replay));
     }
 }
 
@@ -1969,7 +2034,8 @@ void GameController::startComputerTurn() {
             computerGameSettings_.builtinDifficulty);
 
     if (allowBook) {
-        if (const auto bookMove = book_.pickMove(rules_); bookMove.has_value()) {
+        if (const auto bookMove = book_.pickWeightedMove(rules_);
+            bookMove.has_value()) {
             if (!recordMove(*bookMove)) {
                 finishComputerGame(
                     QStringLiteral("*"),

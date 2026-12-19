@@ -49,6 +49,33 @@ constexpr int WeightScaleBits = 6;
 constexpr int OutputScale = 16;
 // Stockfish 16 internal PawnValueEg (~208) maps raw NNUE values to centipawns.
 constexpr int PawnValueInternal = 208;
+
+int scaleNnueToCentipawns(const HeuristicSearch::FastBoard &pos,
+                          const Accumulator &acc, int stm, int bucket,
+                          std::int32_t posVal) {
+    // Stockfish 16 NNUE adjustment (delta=24) and material scaling (npm / 64).
+    constexpr std::int64_t AdjustedDelta = 24;
+    const int opp = stm ^ 1;
+    const std::int32_t psqtVal =
+        (acc.psqt[stm][bucket] - acc.psqt[opp][bucket]) / 2;
+    const std::int64_t nnueInternal =
+        ((1024 - AdjustedDelta) * static_cast<std::int64_t>(psqtVal) +
+         (1024 + AdjustedDelta) * static_cast<std::int64_t>(posVal)) /
+        (1024 * OutputScale);
+
+    const std::int64_t nonPawnMaterial =
+        static_cast<std::int64_t>(std::popcount(pos.byType[HeuristicSearch::Knight])) * 781 +
+        static_cast<std::int64_t>(std::popcount(pos.byType[HeuristicSearch::Bishop])) * 825 +
+        static_cast<std::int64_t>(std::popcount(pos.byType[HeuristicSearch::Rook])) * 1276 +
+        static_cast<std::int64_t>(std::popcount(pos.byType[HeuristicSearch::Queen])) * 2538;
+    const std::int64_t npm = nonPawnMaterial / 64;
+    const std::int64_t scaledInternal = (nnueInternal * (945 + npm)) / 1024;
+
+    // Convert Stockfish internal value to centipawns and orient for White.
+    const int cpStm =
+        static_cast<int>((scaledInternal * 100) / PawnValueInternal);
+    return (stm == HeuristicSearch::White) ? cpStm : -cpStm;
+}
 constexpr char Leb128Magic[] = "COMPRESSED_LEB128";
 constexpr std::size_t Leb128MagicLen = 17;
 constexpr int MaxFeaturesPerRefresh = 32;
@@ -337,6 +364,104 @@ NNUE_TARGET_AVX512 void applyDeltaAvx512(
     const std::int16_t *const *subW, const std::int32_t *const *subP, int subCount,
     const std::int16_t *const *addW, const std::int32_t *const *addP, int addCount,
     std::int16_t *dst2Val = nullptr, std::int32_t *dst2Psqt = nullptr) {
+    if (dst2Val == nullptr && subCount == 1 && addCount == 1) {
+        // Hot path (~70% of calls): quiet move (1 sub, 1 add), 8 ZMM regs/iter.
+        const std::int16_t *s0 = subW[0];
+        const std::int16_t *a0 = addW[0];
+        for (int j = 0; j < L1; j += 256) {
+            __m512i v0 = _mm512_load_si512(reinterpret_cast<const __m512i *>(srcVal + j + 0));
+            __m512i v1 = _mm512_load_si512(reinterpret_cast<const __m512i *>(srcVal + j + 32));
+            __m512i v2 = _mm512_load_si512(reinterpret_cast<const __m512i *>(srcVal + j + 64));
+            __m512i v3 = _mm512_load_si512(reinterpret_cast<const __m512i *>(srcVal + j + 96));
+            __m512i v4 = _mm512_load_si512(reinterpret_cast<const __m512i *>(srcVal + j + 128));
+            __m512i v5 = _mm512_load_si512(reinterpret_cast<const __m512i *>(srcVal + j + 160));
+            __m512i v6 = _mm512_load_si512(reinterpret_cast<const __m512i *>(srcVal + j + 192));
+            __m512i v7 = _mm512_load_si512(reinterpret_cast<const __m512i *>(srcVal + j + 224));
+            v0 = _mm512_sub_epi16(v0, _mm512_load_si512(reinterpret_cast<const __m512i *>(s0 + j + 0)));
+            v1 = _mm512_sub_epi16(v1, _mm512_load_si512(reinterpret_cast<const __m512i *>(s0 + j + 32)));
+            v2 = _mm512_sub_epi16(v2, _mm512_load_si512(reinterpret_cast<const __m512i *>(s0 + j + 64)));
+            v3 = _mm512_sub_epi16(v3, _mm512_load_si512(reinterpret_cast<const __m512i *>(s0 + j + 96)));
+            v4 = _mm512_sub_epi16(v4, _mm512_load_si512(reinterpret_cast<const __m512i *>(s0 + j + 128)));
+            v5 = _mm512_sub_epi16(v5, _mm512_load_si512(reinterpret_cast<const __m512i *>(s0 + j + 160)));
+            v6 = _mm512_sub_epi16(v6, _mm512_load_si512(reinterpret_cast<const __m512i *>(s0 + j + 192)));
+            v7 = _mm512_sub_epi16(v7, _mm512_load_si512(reinterpret_cast<const __m512i *>(s0 + j + 224)));
+            v0 = _mm512_add_epi16(v0, _mm512_load_si512(reinterpret_cast<const __m512i *>(a0 + j + 0)));
+            v1 = _mm512_add_epi16(v1, _mm512_load_si512(reinterpret_cast<const __m512i *>(a0 + j + 32)));
+            v2 = _mm512_add_epi16(v2, _mm512_load_si512(reinterpret_cast<const __m512i *>(a0 + j + 64)));
+            v3 = _mm512_add_epi16(v3, _mm512_load_si512(reinterpret_cast<const __m512i *>(a0 + j + 96)));
+            v4 = _mm512_add_epi16(v4, _mm512_load_si512(reinterpret_cast<const __m512i *>(a0 + j + 128)));
+            v5 = _mm512_add_epi16(v5, _mm512_load_si512(reinterpret_cast<const __m512i *>(a0 + j + 160)));
+            v6 = _mm512_add_epi16(v6, _mm512_load_si512(reinterpret_cast<const __m512i *>(a0 + j + 192)));
+            v7 = _mm512_add_epi16(v7, _mm512_load_si512(reinterpret_cast<const __m512i *>(a0 + j + 224)));
+            _mm512_store_si512(reinterpret_cast<__m512i *>(dstVal + j + 0), v0);
+            _mm512_store_si512(reinterpret_cast<__m512i *>(dstVal + j + 32), v1);
+            _mm512_store_si512(reinterpret_cast<__m512i *>(dstVal + j + 64), v2);
+            _mm512_store_si512(reinterpret_cast<__m512i *>(dstVal + j + 96), v3);
+            _mm512_store_si512(reinterpret_cast<__m512i *>(dstVal + j + 128), v4);
+            _mm512_store_si512(reinterpret_cast<__m512i *>(dstVal + j + 160), v5);
+            _mm512_store_si512(reinterpret_cast<__m512i *>(dstVal + j + 192), v6);
+            _mm512_store_si512(reinterpret_cast<__m512i *>(dstVal + j + 224), v7);
+        }
+        __m256i p = _mm256_load_si256(reinterpret_cast<const __m256i *>(srcPsqt));
+        p = _mm256_sub_epi32(p, _mm256_load_si256(reinterpret_cast<const __m256i *>(subP[0])));
+        p = _mm256_add_epi32(p, _mm256_load_si256(reinterpret_cast<const __m256i *>(addP[0])));
+        _mm256_store_si256(reinterpret_cast<__m256i *>(dstPsqt), p);
+        return;
+    }
+    if (dst2Val == nullptr && subCount == 2 && addCount == 1) {
+        // Hot path (~25% of calls): capture (2 subs, 1 add), 8 ZMM regs/iter.
+        const std::int16_t *s0 = subW[0];
+        const std::int16_t *s1 = subW[1];
+        const std::int16_t *a0 = addW[0];
+        for (int j = 0; j < L1; j += 256) {
+            __m512i v0 = _mm512_load_si512(reinterpret_cast<const __m512i *>(srcVal + j + 0));
+            __m512i v1 = _mm512_load_si512(reinterpret_cast<const __m512i *>(srcVal + j + 32));
+            __m512i v2 = _mm512_load_si512(reinterpret_cast<const __m512i *>(srcVal + j + 64));
+            __m512i v3 = _mm512_load_si512(reinterpret_cast<const __m512i *>(srcVal + j + 96));
+            __m512i v4 = _mm512_load_si512(reinterpret_cast<const __m512i *>(srcVal + j + 128));
+            __m512i v5 = _mm512_load_si512(reinterpret_cast<const __m512i *>(srcVal + j + 160));
+            __m512i v6 = _mm512_load_si512(reinterpret_cast<const __m512i *>(srcVal + j + 192));
+            __m512i v7 = _mm512_load_si512(reinterpret_cast<const __m512i *>(srcVal + j + 224));
+            v0 = _mm512_sub_epi16(v0, _mm512_load_si512(reinterpret_cast<const __m512i *>(s0 + j + 0)));
+            v1 = _mm512_sub_epi16(v1, _mm512_load_si512(reinterpret_cast<const __m512i *>(s0 + j + 32)));
+            v2 = _mm512_sub_epi16(v2, _mm512_load_si512(reinterpret_cast<const __m512i *>(s0 + j + 64)));
+            v3 = _mm512_sub_epi16(v3, _mm512_load_si512(reinterpret_cast<const __m512i *>(s0 + j + 96)));
+            v4 = _mm512_sub_epi16(v4, _mm512_load_si512(reinterpret_cast<const __m512i *>(s0 + j + 128)));
+            v5 = _mm512_sub_epi16(v5, _mm512_load_si512(reinterpret_cast<const __m512i *>(s0 + j + 160)));
+            v6 = _mm512_sub_epi16(v6, _mm512_load_si512(reinterpret_cast<const __m512i *>(s0 + j + 192)));
+            v7 = _mm512_sub_epi16(v7, _mm512_load_si512(reinterpret_cast<const __m512i *>(s0 + j + 224)));
+            v0 = _mm512_sub_epi16(v0, _mm512_load_si512(reinterpret_cast<const __m512i *>(s1 + j + 0)));
+            v1 = _mm512_sub_epi16(v1, _mm512_load_si512(reinterpret_cast<const __m512i *>(s1 + j + 32)));
+            v2 = _mm512_sub_epi16(v2, _mm512_load_si512(reinterpret_cast<const __m512i *>(s1 + j + 64)));
+            v3 = _mm512_sub_epi16(v3, _mm512_load_si512(reinterpret_cast<const __m512i *>(s1 + j + 96)));
+            v4 = _mm512_sub_epi16(v4, _mm512_load_si512(reinterpret_cast<const __m512i *>(s1 + j + 128)));
+            v5 = _mm512_sub_epi16(v5, _mm512_load_si512(reinterpret_cast<const __m512i *>(s1 + j + 160)));
+            v6 = _mm512_sub_epi16(v6, _mm512_load_si512(reinterpret_cast<const __m512i *>(s1 + j + 192)));
+            v7 = _mm512_sub_epi16(v7, _mm512_load_si512(reinterpret_cast<const __m512i *>(s1 + j + 224)));
+            v0 = _mm512_add_epi16(v0, _mm512_load_si512(reinterpret_cast<const __m512i *>(a0 + j + 0)));
+            v1 = _mm512_add_epi16(v1, _mm512_load_si512(reinterpret_cast<const __m512i *>(a0 + j + 32)));
+            v2 = _mm512_add_epi16(v2, _mm512_load_si512(reinterpret_cast<const __m512i *>(a0 + j + 64)));
+            v3 = _mm512_add_epi16(v3, _mm512_load_si512(reinterpret_cast<const __m512i *>(a0 + j + 96)));
+            v4 = _mm512_add_epi16(v4, _mm512_load_si512(reinterpret_cast<const __m512i *>(a0 + j + 128)));
+            v5 = _mm512_add_epi16(v5, _mm512_load_si512(reinterpret_cast<const __m512i *>(a0 + j + 160)));
+            v6 = _mm512_add_epi16(v6, _mm512_load_si512(reinterpret_cast<const __m512i *>(a0 + j + 192)));
+            v7 = _mm512_add_epi16(v7, _mm512_load_si512(reinterpret_cast<const __m512i *>(a0 + j + 224)));
+            _mm512_store_si512(reinterpret_cast<__m512i *>(dstVal + j + 0), v0);
+            _mm512_store_si512(reinterpret_cast<__m512i *>(dstVal + j + 32), v1);
+            _mm512_store_si512(reinterpret_cast<__m512i *>(dstVal + j + 64), v2);
+            _mm512_store_si512(reinterpret_cast<__m512i *>(dstVal + j + 96), v3);
+            _mm512_store_si512(reinterpret_cast<__m512i *>(dstVal + j + 128), v4);
+            _mm512_store_si512(reinterpret_cast<__m512i *>(dstVal + j + 160), v5);
+            _mm512_store_si512(reinterpret_cast<__m512i *>(dstVal + j + 192), v6);
+            _mm512_store_si512(reinterpret_cast<__m512i *>(dstVal + j + 224), v7);
+        }
+        __m256i p = _mm256_load_si256(reinterpret_cast<const __m256i *>(srcPsqt));
+        p = _mm256_sub_epi32(p, _mm256_load_si256(reinterpret_cast<const __m256i *>(subP[0])));
+        p = _mm256_sub_epi32(p, _mm256_load_si256(reinterpret_cast<const __m256i *>(subP[1])));
+        p = _mm256_add_epi32(p, _mm256_load_si256(reinterpret_cast<const __m256i *>(addP[0])));
+        _mm256_store_si256(reinterpret_cast<__m256i *>(dstPsqt), p);
+        return;
+    }
     if (subCount + addCount <= 8) {
         for (int j = 0; j < L1; j += 128) {
             __m512i v0 = _mm512_load_si512(reinterpret_cast<const __m512i *>(srcVal + j));
@@ -617,17 +742,24 @@ NNUE_TARGET_AVX512_VNNI std::int32_t forwardNetworkAvx512Vnni(
         _mm_slli_si128(lin8, 15));
     const __m128i ac1Hi = _mm_and_si128(
         _mm_srli_si128(lin8, 1), _mm_setr_epi32(-1, -1, -1, 0x0000FFFF));
-    alignas(64) std::array<std::uint8_t, L2Input> ac1{};
-    _mm_store_si128(reinterpret_cast<__m128i *>(ac1.data()), ac1Lo);
-    _mm_store_si128(reinterpret_cast<__m128i *>(ac1.data() + 16), ac1Hi);
 
     // Layer 1 (32 -> 32) in two __m512i accumulators with VNNI.
-    const auto *ac1_32 = reinterpret_cast<const std::uint32_t *>(ac1.data());
+    // Extract 32-bit blocks straight from SIMD registers (no stack bounce).
+    const std::uint32_t ac1Blocks[8] = {
+        static_cast<std::uint32_t>(_mm_cvtsi128_si32(ac1Lo)),
+        static_cast<std::uint32_t>(_mm_extract_epi32(ac1Lo, 1)),
+        static_cast<std::uint32_t>(_mm_extract_epi32(ac1Lo, 2)),
+        static_cast<std::uint32_t>(_mm_extract_epi32(ac1Lo, 3)),
+        static_cast<std::uint32_t>(_mm_cvtsi128_si32(ac1Hi)),
+        static_cast<std::uint32_t>(_mm_extract_epi32(ac1Hi, 1)),
+        static_cast<std::uint32_t>(_mm_extract_epi32(ac1Hi, 2)),
+        static_cast<std::uint32_t>(_mm_extract_epi32(ac1Hi, 3)),
+    };
     __m512i l1_0 = _mm512_load_si512(reinterpret_cast<const __m512i *>(fc1Bias));
     __m512i l1_1 = _mm512_load_si512(reinterpret_cast<const __m512i *>(fc1Bias + 16));
     constexpr int NumBlocks1 = L2Input / 4;
     for (int b = 0; b < NumBlocks1; ++b) {
-        const std::uint32_t x = ac1_32[b];
+        const std::uint32_t x = ac1Blocks[b];
         if (x == 0) {
             continue;
         }
@@ -772,16 +904,23 @@ NNUE_TARGET_AVX512 std::int32_t forwardNetworkAvx512(
         _mm_slli_si128(lin8, 15));
     const __m128i ac1Hi = _mm_and_si128(
         _mm_srli_si128(lin8, 1), _mm_setr_epi32(-1, -1, -1, 0x0000FFFF));
-    alignas(64) std::array<std::uint8_t, L2Input> ac1{};
-    _mm_store_si128(reinterpret_cast<__m128i *>(ac1.data()), ac1Lo);
-    _mm_store_si128(reinterpret_cast<__m128i *>(ac1.data() + 16), ac1Hi);
 
-    const auto *ac1_32 = reinterpret_cast<const std::uint32_t *>(ac1.data());
+    // Extract 32-bit blocks straight from SIMD registers (no stack bounce).
+    const std::uint32_t ac1Blocks[8] = {
+        static_cast<std::uint32_t>(_mm_cvtsi128_si32(ac1Lo)),
+        static_cast<std::uint32_t>(_mm_extract_epi32(ac1Lo, 1)),
+        static_cast<std::uint32_t>(_mm_extract_epi32(ac1Lo, 2)),
+        static_cast<std::uint32_t>(_mm_extract_epi32(ac1Lo, 3)),
+        static_cast<std::uint32_t>(_mm_cvtsi128_si32(ac1Hi)),
+        static_cast<std::uint32_t>(_mm_extract_epi32(ac1Hi, 1)),
+        static_cast<std::uint32_t>(_mm_extract_epi32(ac1Hi, 2)),
+        static_cast<std::uint32_t>(_mm_extract_epi32(ac1Hi, 3)),
+    };
     __m512i l1_0 = _mm512_load_si512(reinterpret_cast<const __m512i *>(fc1Bias));
     __m512i l1_1 = _mm512_load_si512(reinterpret_cast<const __m512i *>(fc1Bias + 16));
     constexpr int NumBlocks1 = L2Input / 4;
     for (int b = 0; b < NumBlocks1; ++b) {
-        const std::uint32_t x = ac1_32[b];
+        const std::uint32_t x = ac1Blocks[b];
         if (x == 0) {
             continue;
         }
@@ -1218,21 +1357,28 @@ NNUE_TARGET_AVX2 std::int32_t forwardNetworkAvx2(
         _mm_slli_si128(lin8, 15));
     const __m128i ac1Hi = _mm_and_si128(
         _mm_srli_si128(lin8, 1), _mm_setr_epi32(-1, -1, -1, 0x0000FFFF));
-    alignas(64) std::array<std::uint8_t, L2Input> ac1{};
-    _mm_store_si128(reinterpret_cast<__m128i *>(ac1.data()), ac1Lo);
-    _mm_store_si128(reinterpret_cast<__m128i *>(ac1.data() + 16), ac1Hi);
 
     // Layer 1 (32 -> 32) using column-packed weights (4x __m256i = 32 neurons).
-    // Branchless across all 8 dense blocks to avoid misprediction stalls.
-    const auto *ac1_32 = reinterpret_cast<const std::uint32_t *>(ac1.data());
+    // Broadcast each 32-bit block directly from SIMD registers (no stack bounce)
+    // and keep all 8 dense blocks branchless to avoid misprediction stalls.
     __m256i l1_0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(fc1Bias));
     __m256i l1_1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(fc1Bias + 8));
     __m256i l1_2 = _mm256_load_si256(reinterpret_cast<const __m256i *>(fc1Bias + 16));
     __m256i l1_3 = _mm256_load_si256(reinterpret_cast<const __m256i *>(fc1Bias + 24));
 
+    const __m256i inBlocks[8] = {
+        _mm256_broadcastd_epi32(ac1Lo),
+        _mm256_broadcastd_epi32(_mm_shuffle_epi32(ac1Lo, _MM_SHUFFLE(1, 1, 1, 1))),
+        _mm256_broadcastd_epi32(_mm_shuffle_epi32(ac1Lo, _MM_SHUFFLE(2, 2, 2, 2))),
+        _mm256_broadcastd_epi32(_mm_shuffle_epi32(ac1Lo, _MM_SHUFFLE(3, 3, 3, 3))),
+        _mm256_broadcastd_epi32(ac1Hi),
+        _mm256_broadcastd_epi32(_mm_shuffle_epi32(ac1Hi, _MM_SHUFFLE(1, 1, 1, 1))),
+        _mm256_broadcastd_epi32(_mm_shuffle_epi32(ac1Hi, _MM_SHUFFLE(2, 2, 2, 2))),
+        _mm256_broadcastd_epi32(_mm_shuffle_epi32(ac1Hi, _MM_SHUFFLE(3, 3, 3, 3))),
+    };
     constexpr int NumBlocks1 = L2Input / 4;
     for (int b = 0; b < NumBlocks1; ++b) {
-        const __m256i in = _mm256_set1_epi32(static_cast<std::int32_t>(ac1_32[b]));
+        const __m256i in = inBlocks[b];
         const std::int8_t *col = fc1WeightCol + b * (L3 * 4);
         l1_0 = _mm256_add_epi32(l1_0, _mm256_madd_epi16(_mm256_maddubs_epi16(in, _mm256_load_si256(reinterpret_cast<const __m256i *>(col + 0))), ones));
         l1_1 = _mm256_add_epi32(l1_1, _mm256_madd_epi16(_mm256_maddubs_epi16(in, _mm256_load_si256(reinterpret_cast<const __m256i *>(col + 32))), ones));
@@ -1274,6 +1420,108 @@ NNUE_TARGET_SSE41 void applyDeltaSse41(
     const std::int16_t *const *subW, const std::int32_t *const *subP, int subCount,
     const std::int16_t *const *addW, const std::int32_t *const *addP, int addCount,
     std::int16_t *dst2Val = nullptr, std::int32_t *dst2Psqt = nullptr) {
+    if (dst2Val == nullptr && subCount == 1 && addCount == 1) {
+        // Hot path (~70% of calls): quiet move (1 sub, 1 add), 8 XMM regs/iter.
+        const std::int16_t *s0 = subW[0];
+        const std::int16_t *a0 = addW[0];
+        for (int j = 0; j < L1; j += 64) {
+            __m128i v0 = _mm_load_si128(reinterpret_cast<const __m128i *>(srcVal + j + 0));
+            __m128i v1 = _mm_load_si128(reinterpret_cast<const __m128i *>(srcVal + j + 8));
+            __m128i v2 = _mm_load_si128(reinterpret_cast<const __m128i *>(srcVal + j + 16));
+            __m128i v3 = _mm_load_si128(reinterpret_cast<const __m128i *>(srcVal + j + 24));
+            __m128i v4 = _mm_load_si128(reinterpret_cast<const __m128i *>(srcVal + j + 32));
+            __m128i v5 = _mm_load_si128(reinterpret_cast<const __m128i *>(srcVal + j + 40));
+            __m128i v6 = _mm_load_si128(reinterpret_cast<const __m128i *>(srcVal + j + 48));
+            __m128i v7 = _mm_load_si128(reinterpret_cast<const __m128i *>(srcVal + j + 56));
+            v0 = _mm_sub_epi16(v0, _mm_load_si128(reinterpret_cast<const __m128i *>(s0 + j + 0)));
+            v1 = _mm_sub_epi16(v1, _mm_load_si128(reinterpret_cast<const __m128i *>(s0 + j + 8)));
+            v2 = _mm_sub_epi16(v2, _mm_load_si128(reinterpret_cast<const __m128i *>(s0 + j + 16)));
+            v3 = _mm_sub_epi16(v3, _mm_load_si128(reinterpret_cast<const __m128i *>(s0 + j + 24)));
+            v4 = _mm_sub_epi16(v4, _mm_load_si128(reinterpret_cast<const __m128i *>(s0 + j + 32)));
+            v5 = _mm_sub_epi16(v5, _mm_load_si128(reinterpret_cast<const __m128i *>(s0 + j + 40)));
+            v6 = _mm_sub_epi16(v6, _mm_load_si128(reinterpret_cast<const __m128i *>(s0 + j + 48)));
+            v7 = _mm_sub_epi16(v7, _mm_load_si128(reinterpret_cast<const __m128i *>(s0 + j + 56)));
+            v0 = _mm_add_epi16(v0, _mm_load_si128(reinterpret_cast<const __m128i *>(a0 + j + 0)));
+            v1 = _mm_add_epi16(v1, _mm_load_si128(reinterpret_cast<const __m128i *>(a0 + j + 8)));
+            v2 = _mm_add_epi16(v2, _mm_load_si128(reinterpret_cast<const __m128i *>(a0 + j + 16)));
+            v3 = _mm_add_epi16(v3, _mm_load_si128(reinterpret_cast<const __m128i *>(a0 + j + 24)));
+            v4 = _mm_add_epi16(v4, _mm_load_si128(reinterpret_cast<const __m128i *>(a0 + j + 32)));
+            v5 = _mm_add_epi16(v5, _mm_load_si128(reinterpret_cast<const __m128i *>(a0 + j + 40)));
+            v6 = _mm_add_epi16(v6, _mm_load_si128(reinterpret_cast<const __m128i *>(a0 + j + 48)));
+            v7 = _mm_add_epi16(v7, _mm_load_si128(reinterpret_cast<const __m128i *>(a0 + j + 56)));
+            _mm_store_si128(reinterpret_cast<__m128i *>(dstVal + j + 0), v0);
+            _mm_store_si128(reinterpret_cast<__m128i *>(dstVal + j + 8), v1);
+            _mm_store_si128(reinterpret_cast<__m128i *>(dstVal + j + 16), v2);
+            _mm_store_si128(reinterpret_cast<__m128i *>(dstVal + j + 24), v3);
+            _mm_store_si128(reinterpret_cast<__m128i *>(dstVal + j + 32), v4);
+            _mm_store_si128(reinterpret_cast<__m128i *>(dstVal + j + 40), v5);
+            _mm_store_si128(reinterpret_cast<__m128i *>(dstVal + j + 48), v6);
+            _mm_store_si128(reinterpret_cast<__m128i *>(dstVal + j + 56), v7);
+        }
+        for (int b = 0; b < PsqtBuckets; b += 4) {
+            __m128i p = _mm_load_si128(reinterpret_cast<const __m128i *>(srcPsqt + b));
+            p = _mm_sub_epi32(p, _mm_load_si128(reinterpret_cast<const __m128i *>(subP[0] + b)));
+            p = _mm_add_epi32(p, _mm_load_si128(reinterpret_cast<const __m128i *>(addP[0] + b)));
+            _mm_store_si128(reinterpret_cast<__m128i *>(dstPsqt + b), p);
+        }
+        return;
+    }
+    if (dst2Val == nullptr && subCount == 2 && addCount == 1) {
+        // Hot path (~25% of calls): capture (2 subs, 1 add), 8 XMM regs/iter.
+        const std::int16_t *s0 = subW[0];
+        const std::int16_t *s1 = subW[1];
+        const std::int16_t *a0 = addW[0];
+        for (int j = 0; j < L1; j += 64) {
+            __m128i v0 = _mm_load_si128(reinterpret_cast<const __m128i *>(srcVal + j + 0));
+            __m128i v1 = _mm_load_si128(reinterpret_cast<const __m128i *>(srcVal + j + 8));
+            __m128i v2 = _mm_load_si128(reinterpret_cast<const __m128i *>(srcVal + j + 16));
+            __m128i v3 = _mm_load_si128(reinterpret_cast<const __m128i *>(srcVal + j + 24));
+            __m128i v4 = _mm_load_si128(reinterpret_cast<const __m128i *>(srcVal + j + 32));
+            __m128i v5 = _mm_load_si128(reinterpret_cast<const __m128i *>(srcVal + j + 40));
+            __m128i v6 = _mm_load_si128(reinterpret_cast<const __m128i *>(srcVal + j + 48));
+            __m128i v7 = _mm_load_si128(reinterpret_cast<const __m128i *>(srcVal + j + 56));
+            v0 = _mm_sub_epi16(v0, _mm_load_si128(reinterpret_cast<const __m128i *>(s0 + j + 0)));
+            v1 = _mm_sub_epi16(v1, _mm_load_si128(reinterpret_cast<const __m128i *>(s0 + j + 8)));
+            v2 = _mm_sub_epi16(v2, _mm_load_si128(reinterpret_cast<const __m128i *>(s0 + j + 16)));
+            v3 = _mm_sub_epi16(v3, _mm_load_si128(reinterpret_cast<const __m128i *>(s0 + j + 24)));
+            v4 = _mm_sub_epi16(v4, _mm_load_si128(reinterpret_cast<const __m128i *>(s0 + j + 32)));
+            v5 = _mm_sub_epi16(v5, _mm_load_si128(reinterpret_cast<const __m128i *>(s0 + j + 40)));
+            v6 = _mm_sub_epi16(v6, _mm_load_si128(reinterpret_cast<const __m128i *>(s0 + j + 48)));
+            v7 = _mm_sub_epi16(v7, _mm_load_si128(reinterpret_cast<const __m128i *>(s0 + j + 56)));
+            v0 = _mm_sub_epi16(v0, _mm_load_si128(reinterpret_cast<const __m128i *>(s1 + j + 0)));
+            v1 = _mm_sub_epi16(v1, _mm_load_si128(reinterpret_cast<const __m128i *>(s1 + j + 8)));
+            v2 = _mm_sub_epi16(v2, _mm_load_si128(reinterpret_cast<const __m128i *>(s1 + j + 16)));
+            v3 = _mm_sub_epi16(v3, _mm_load_si128(reinterpret_cast<const __m128i *>(s1 + j + 24)));
+            v4 = _mm_sub_epi16(v4, _mm_load_si128(reinterpret_cast<const __m128i *>(s1 + j + 32)));
+            v5 = _mm_sub_epi16(v5, _mm_load_si128(reinterpret_cast<const __m128i *>(s1 + j + 40)));
+            v6 = _mm_sub_epi16(v6, _mm_load_si128(reinterpret_cast<const __m128i *>(s1 + j + 48)));
+            v7 = _mm_sub_epi16(v7, _mm_load_si128(reinterpret_cast<const __m128i *>(s1 + j + 56)));
+            v0 = _mm_add_epi16(v0, _mm_load_si128(reinterpret_cast<const __m128i *>(a0 + j + 0)));
+            v1 = _mm_add_epi16(v1, _mm_load_si128(reinterpret_cast<const __m128i *>(a0 + j + 8)));
+            v2 = _mm_add_epi16(v2, _mm_load_si128(reinterpret_cast<const __m128i *>(a0 + j + 16)));
+            v3 = _mm_add_epi16(v3, _mm_load_si128(reinterpret_cast<const __m128i *>(a0 + j + 24)));
+            v4 = _mm_add_epi16(v4, _mm_load_si128(reinterpret_cast<const __m128i *>(a0 + j + 32)));
+            v5 = _mm_add_epi16(v5, _mm_load_si128(reinterpret_cast<const __m128i *>(a0 + j + 40)));
+            v6 = _mm_add_epi16(v6, _mm_load_si128(reinterpret_cast<const __m128i *>(a0 + j + 48)));
+            v7 = _mm_add_epi16(v7, _mm_load_si128(reinterpret_cast<const __m128i *>(a0 + j + 56)));
+            _mm_store_si128(reinterpret_cast<__m128i *>(dstVal + j + 0), v0);
+            _mm_store_si128(reinterpret_cast<__m128i *>(dstVal + j + 8), v1);
+            _mm_store_si128(reinterpret_cast<__m128i *>(dstVal + j + 16), v2);
+            _mm_store_si128(reinterpret_cast<__m128i *>(dstVal + j + 24), v3);
+            _mm_store_si128(reinterpret_cast<__m128i *>(dstVal + j + 32), v4);
+            _mm_store_si128(reinterpret_cast<__m128i *>(dstVal + j + 40), v5);
+            _mm_store_si128(reinterpret_cast<__m128i *>(dstVal + j + 48), v6);
+            _mm_store_si128(reinterpret_cast<__m128i *>(dstVal + j + 56), v7);
+        }
+        for (int b = 0; b < PsqtBuckets; b += 4) {
+            __m128i p = _mm_load_si128(reinterpret_cast<const __m128i *>(srcPsqt + b));
+            p = _mm_sub_epi32(p, _mm_load_si128(reinterpret_cast<const __m128i *>(subP[0] + b)));
+            p = _mm_sub_epi32(p, _mm_load_si128(reinterpret_cast<const __m128i *>(subP[1] + b)));
+            p = _mm_add_epi32(p, _mm_load_si128(reinterpret_cast<const __m128i *>(addP[0] + b)));
+            _mm_store_si128(reinterpret_cast<__m128i *>(dstPsqt + b), p);
+        }
+        return;
+    }
     if (subCount + addCount <= 8) {
         for (int j = 0; j < L1; j += 32) {
             __m128i v0 = _mm_load_si128(reinterpret_cast<const __m128i *>(srcVal + j));
@@ -1716,6 +1964,108 @@ void applyDeltaNeon(
     const std::int16_t *const *subW, const std::int32_t *const *subP, int subCount,
     const std::int16_t *const *addW, const std::int32_t *const *addP, int addCount,
     std::int16_t *dst2Val = nullptr, std::int32_t *dst2Psqt = nullptr) {
+    if (dst2Val == nullptr && subCount == 1 && addCount == 1) {
+        // Hot path (~70% of calls): quiet move (1 sub, 1 add), 8 NEON regs/iter.
+        const std::int16_t *s0 = subW[0];
+        const std::int16_t *a0 = addW[0];
+        for (int j = 0; j < L1; j += 64) {
+            int16x8_t v0 = vld1q_s16(srcVal + j + 0);
+            int16x8_t v1 = vld1q_s16(srcVal + j + 8);
+            int16x8_t v2 = vld1q_s16(srcVal + j + 16);
+            int16x8_t v3 = vld1q_s16(srcVal + j + 24);
+            int16x8_t v4 = vld1q_s16(srcVal + j + 32);
+            int16x8_t v5 = vld1q_s16(srcVal + j + 40);
+            int16x8_t v6 = vld1q_s16(srcVal + j + 48);
+            int16x8_t v7 = vld1q_s16(srcVal + j + 56);
+            v0 = vsubq_s16(v0, vld1q_s16(s0 + j + 0));
+            v1 = vsubq_s16(v1, vld1q_s16(s0 + j + 8));
+            v2 = vsubq_s16(v2, vld1q_s16(s0 + j + 16));
+            v3 = vsubq_s16(v3, vld1q_s16(s0 + j + 24));
+            v4 = vsubq_s16(v4, vld1q_s16(s0 + j + 32));
+            v5 = vsubq_s16(v5, vld1q_s16(s0 + j + 40));
+            v6 = vsubq_s16(v6, vld1q_s16(s0 + j + 48));
+            v7 = vsubq_s16(v7, vld1q_s16(s0 + j + 56));
+            v0 = vaddq_s16(v0, vld1q_s16(a0 + j + 0));
+            v1 = vaddq_s16(v1, vld1q_s16(a0 + j + 8));
+            v2 = vaddq_s16(v2, vld1q_s16(a0 + j + 16));
+            v3 = vaddq_s16(v3, vld1q_s16(a0 + j + 24));
+            v4 = vaddq_s16(v4, vld1q_s16(a0 + j + 32));
+            v5 = vaddq_s16(v5, vld1q_s16(a0 + j + 40));
+            v6 = vaddq_s16(v6, vld1q_s16(a0 + j + 48));
+            v7 = vaddq_s16(v7, vld1q_s16(a0 + j + 56));
+            vst1q_s16(dstVal + j + 0, v0);
+            vst1q_s16(dstVal + j + 8, v1);
+            vst1q_s16(dstVal + j + 16, v2);
+            vst1q_s16(dstVal + j + 24, v3);
+            vst1q_s16(dstVal + j + 32, v4);
+            vst1q_s16(dstVal + j + 40, v5);
+            vst1q_s16(dstVal + j + 48, v6);
+            vst1q_s16(dstVal + j + 56, v7);
+        }
+        for (int b = 0; b < PsqtBuckets; b += 4) {
+            int32x4_t p = vld1q_s32(srcPsqt + b);
+            p = vsubq_s32(p, vld1q_s32(subP[0] + b));
+            p = vaddq_s32(p, vld1q_s32(addP[0] + b));
+            vst1q_s32(dstPsqt + b, p);
+        }
+        return;
+    }
+    if (dst2Val == nullptr && subCount == 2 && addCount == 1) {
+        // Hot path (~25% of calls): capture (2 subs, 1 add), 8 NEON regs/iter.
+        const std::int16_t *s0 = subW[0];
+        const std::int16_t *s1 = subW[1];
+        const std::int16_t *a0 = addW[0];
+        for (int j = 0; j < L1; j += 64) {
+            int16x8_t v0 = vld1q_s16(srcVal + j + 0);
+            int16x8_t v1 = vld1q_s16(srcVal + j + 8);
+            int16x8_t v2 = vld1q_s16(srcVal + j + 16);
+            int16x8_t v3 = vld1q_s16(srcVal + j + 24);
+            int16x8_t v4 = vld1q_s16(srcVal + j + 32);
+            int16x8_t v5 = vld1q_s16(srcVal + j + 40);
+            int16x8_t v6 = vld1q_s16(srcVal + j + 48);
+            int16x8_t v7 = vld1q_s16(srcVal + j + 56);
+            v0 = vsubq_s16(v0, vld1q_s16(s0 + j + 0));
+            v1 = vsubq_s16(v1, vld1q_s16(s0 + j + 8));
+            v2 = vsubq_s16(v2, vld1q_s16(s0 + j + 16));
+            v3 = vsubq_s16(v3, vld1q_s16(s0 + j + 24));
+            v4 = vsubq_s16(v4, vld1q_s16(s0 + j + 32));
+            v5 = vsubq_s16(v5, vld1q_s16(s0 + j + 40));
+            v6 = vsubq_s16(v6, vld1q_s16(s0 + j + 48));
+            v7 = vsubq_s16(v7, vld1q_s16(s0 + j + 56));
+            v0 = vsubq_s16(v0, vld1q_s16(s1 + j + 0));
+            v1 = vsubq_s16(v1, vld1q_s16(s1 + j + 8));
+            v2 = vsubq_s16(v2, vld1q_s16(s1 + j + 16));
+            v3 = vsubq_s16(v3, vld1q_s16(s1 + j + 24));
+            v4 = vsubq_s16(v4, vld1q_s16(s1 + j + 32));
+            v5 = vsubq_s16(v5, vld1q_s16(s1 + j + 40));
+            v6 = vsubq_s16(v6, vld1q_s16(s1 + j + 48));
+            v7 = vsubq_s16(v7, vld1q_s16(s1 + j + 56));
+            v0 = vaddq_s16(v0, vld1q_s16(a0 + j + 0));
+            v1 = vaddq_s16(v1, vld1q_s16(a0 + j + 8));
+            v2 = vaddq_s16(v2, vld1q_s16(a0 + j + 16));
+            v3 = vaddq_s16(v3, vld1q_s16(a0 + j + 24));
+            v4 = vaddq_s16(v4, vld1q_s16(a0 + j + 32));
+            v5 = vaddq_s16(v5, vld1q_s16(a0 + j + 40));
+            v6 = vaddq_s16(v6, vld1q_s16(a0 + j + 48));
+            v7 = vaddq_s16(v7, vld1q_s16(a0 + j + 56));
+            vst1q_s16(dstVal + j + 0, v0);
+            vst1q_s16(dstVal + j + 8, v1);
+            vst1q_s16(dstVal + j + 16, v2);
+            vst1q_s16(dstVal + j + 24, v3);
+            vst1q_s16(dstVal + j + 32, v4);
+            vst1q_s16(dstVal + j + 40, v5);
+            vst1q_s16(dstVal + j + 48, v6);
+            vst1q_s16(dstVal + j + 56, v7);
+        }
+        for (int b = 0; b < PsqtBuckets; b += 4) {
+            int32x4_t p = vld1q_s32(srcPsqt + b);
+            p = vsubq_s32(p, vld1q_s32(subP[0] + b));
+            p = vsubq_s32(p, vld1q_s32(subP[1] + b));
+            p = vaddq_s32(p, vld1q_s32(addP[0] + b));
+            vst1q_s32(dstPsqt + b, p);
+        }
+        return;
+    }
     if (subCount + addCount <= 8) {
         for (int j = 0; j < L1; j += 32) {
             int16x8_t v0 = vld1q_s16(srcVal + j);
@@ -1954,13 +2304,38 @@ std::int32_t forwardNetworkNeon(
         }
     }
 
-    int32x4_t acc0 = vld1q_s32(fc0Bias + 0);
-    int32x4_t acc1 = vld1q_s32(fc0Bias + 4);
-    int32x4_t acc2 = vld1q_s32(fc0Bias + 8);
-    int32x4_t acc3 = vld1q_s32(fc0Bias + 12);
+    int32x4_t acc0a = vld1q_s32(fc0Bias + 0);
+    int32x4_t acc1a = vld1q_s32(fc0Bias + 4);
+    int32x4_t acc2a = vld1q_s32(fc0Bias + 8);
+    int32x4_t acc3a = vld1q_s32(fc0Bias + 12);
+    int32x4_t acc0b = vdupq_n_s32(0);
+    int32x4_t acc1b = vdupq_n_s32(0);
+    int32x4_t acc2b = vdupq_n_s32(0);
+    int32x4_t acc3b = vdupq_n_s32(0);
 
     const auto *inputs32 = reinterpret_cast<const std::uint32_t *>(transformed.data());
-    for (int k = 0; k < nzCount; ++k) {
+    int k = 0;
+    for (; k + 1 < nzCount; k += 2) {
+        const int b0 = nzBlocks[k];
+        const int b1 = nzBlocks[k + 1];
+        const std::uint32_t x0 = inputs32[b0];
+        const std::uint32_t x1 = inputs32[b1];
+        const std::int8_t *col0 = fc0WeightCol + b0 * (L2Padded * 4);
+        const std::int8_t *col1 = fc0WeightCol + b1 * (L2Padded * 4);
+        neonAdd4Neurons(acc0a, x0, col0 + 0);
+        neonAdd4Neurons(acc1a, x0, col0 + 16);
+        neonAdd4Neurons(acc2a, x0, col0 + 32);
+        neonAdd4Neurons(acc3a, x0, col0 + 48);
+        neonAdd4Neurons(acc0b, x1, col1 + 0);
+        neonAdd4Neurons(acc1b, x1, col1 + 16);
+        neonAdd4Neurons(acc2b, x1, col1 + 32);
+        neonAdd4Neurons(acc3b, x1, col1 + 48);
+    }
+    int32x4_t acc0 = vaddq_s32(acc0a, acc0b);
+    int32x4_t acc1 = vaddq_s32(acc1a, acc1b);
+    int32x4_t acc2 = vaddq_s32(acc2a, acc2b);
+    int32x4_t acc3 = vaddq_s32(acc3a, acc3b);
+    if (k < nzCount) {
         const int b = nzBlocks[k];
         const std::uint32_t x = inputs32[b];
         const std::int8_t *col = fc0WeightCol + b * (L2Padded * 4);
@@ -1970,39 +2345,67 @@ std::int32_t forwardNetworkNeon(
         neonAdd4Neurons(acc3, x, col + 48);
     }
 
-    alignas(64) std::array<std::int32_t, L2Padded> fc0Out{};
-    vst1q_s32(fc0Out.data() + 0, acc0);
-    vst1q_s32(fc0Out.data() + 4, acc1);
-    vst1q_s32(fc0Out.data() + 8, acc2);
-    vst1q_s32(fc0Out.data() + 12, acc3);
-
+    const std::int32_t skipVal = vgetq_lane_s32(acc3, 3);
     const std::int32_t fwdOut =
-        static_cast<std::int32_t>((static_cast<std::int64_t>(fc0Out[L2]) *
+        static_cast<std::int32_t>((static_cast<std::int64_t>(skipVal) *
                                    (600 * OutputScale)) /
                                   (127 * (1 << WeightScaleBits)));
 
-    alignas(64) std::array<std::uint8_t, L2Input> ac1{};
-    for (int i = 0; i < L2; ++i) {
-        const std::int64_t x = fc0Out[i];
-        const std::int64_t sqr = (x * x) >> (2 * WeightScaleBits + 7);
-        ac1[i] = static_cast<std::uint8_t>(std::clamp<std::int64_t>(sqr, 0, 127));
-        ac1[L2 + i] = static_cast<std::uint8_t>(
-            std::clamp<std::int32_t>(fc0Out[i] >> WeightScaleBits, 0, 127));
-    }
-    ac1[30] = 0;
-    ac1[31] = 0;
+    // Vectorized bit-exact dual activation (SqrClippedReLU || ClippedReLU).
+    const int16x4_t zero4 = vdup_n_s16(0);
+    const int16x4_t max127_4 = vdup_n_s16(127);
+    const uint16x4_t max127_u4 = vdup_n_u16(127);
+    const int16x4_t x0 = vqmovn_s32(acc0);
+    const int16x4_t x1 = vqmovn_s32(acc1);
+    const int16x4_t x2 = vqmovn_s32(acc2);
+    const int16x4_t x3 = vqmovn_s32(acc3);
+    const uint16x4_t s0 = vmin_u16(
+        vqmovn_u32(vshrq_n_u32(vreinterpretq_u32_s32(vmull_s16(x0, x0)), 2 * WeightScaleBits + 7)),
+        max127_u4);
+    const uint16x4_t s1 = vmin_u16(
+        vqmovn_u32(vshrq_n_u32(vreinterpretq_u32_s32(vmull_s16(x1, x1)), 2 * WeightScaleBits + 7)),
+        max127_u4);
+    const uint16x4_t s2 = vmin_u16(
+        vqmovn_u32(vshrq_n_u32(vreinterpretq_u32_s32(vmull_s16(x2, x2)), 2 * WeightScaleBits + 7)),
+        max127_u4);
+    const uint16x4_t s3 = vmin_u16(
+        vqmovn_u32(vshrq_n_u32(vreinterpretq_u32_s32(vmull_s16(x3, x3)), 2 * WeightScaleBits + 7)),
+        max127_u4);
+    const int16x4_t l0 = vmin_s16(vmax_s16(vqmovn_s32(vshrq_n_s32(acc0, WeightScaleBits)), zero4), max127_4);
+    const int16x4_t l1v = vmin_s16(vmax_s16(vqmovn_s32(vshrq_n_s32(acc1, WeightScaleBits)), zero4), max127_4);
+    const int16x4_t l2v = vmin_s16(vmax_s16(vqmovn_s32(vshrq_n_s32(acc2, WeightScaleBits)), zero4), max127_4);
+    const int16x4_t l3v = vmin_s16(vmax_s16(vqmovn_s32(vshrq_n_s32(acc3, WeightScaleBits)), zero4), max127_4);
+    const uint8x16_t sqr8 = vcombine_u8(
+        vqmovn_u16(vcombine_u16(s0, s1)),
+        vqmovn_u16(vcombine_u16(s2, s3)));
+    const uint8x16_t lin8 = vcombine_u8(
+        vqmovun_s16(vcombine_s16(l0, l1v)),
+        vqmovun_s16(vcombine_s16(l2v, l3v)));
+    const uint8x16_t zeroU8 = vdupq_n_u8(0);
+    const uint8x16_t ac1Lo = vsetq_lane_u8(vgetq_lane_u8(lin8, 0), sqr8, 15);
+    const uint8x16_t ac1Hi = vsetq_lane_u8(0, vextq_u8(lin8, zeroU8, 1), 14);
+    const uint32x4_t ac1Lo32 = vreinterpretq_u32_u8(ac1Lo);
+    const uint32x4_t ac1Hi32 = vreinterpretq_u32_u8(ac1Hi);
 
+    // Layer 1 (32 -> 32): branchless across all 8 dense blocks, straight from
+    // SIMD registers (no stack bounce or branch mispredictions).
     int32x4_t l1[8];
     for (int i = 0; i < 8; ++i) {
         l1[i] = vld1q_s32(fc1Bias + i * 4);
     }
-    const auto *ac1_32 = reinterpret_cast<const std::uint32_t *>(ac1.data());
+    const std::uint32_t ac1Blocks[8] = {
+        vgetq_lane_u32(ac1Lo32, 0),
+        vgetq_lane_u32(ac1Lo32, 1),
+        vgetq_lane_u32(ac1Lo32, 2),
+        vgetq_lane_u32(ac1Lo32, 3),
+        vgetq_lane_u32(ac1Hi32, 0),
+        vgetq_lane_u32(ac1Hi32, 1),
+        vgetq_lane_u32(ac1Hi32, 2),
+        vgetq_lane_u32(ac1Hi32, 3),
+    };
     constexpr int NumBlocks1 = L2Input / 4;
     for (int b = 0; b < NumBlocks1; ++b) {
-        const std::uint32_t x = ac1_32[b];
-        if (x == 0) {
-            continue;
-        }
+        const std::uint32_t x = ac1Blocks[b];
         const std::int8_t *col = fc1WeightCol + b * (L3 * 4);
         for (int i = 0; i < 8; ++i) {
             neonAdd4Neurons(l1[i], x, col + i * 16);
@@ -2683,12 +3086,7 @@ int Network::evaluateFromAccumulator(const HeuristicSearch::FastBoard &pos,
         stack.fc1Bias.data(), stack.fc1WeightCol.data(),
         stack.fc2Bias, stack.fc2Weight.data());
 
-    const std::int32_t psqtVal = (acc.psqt[stm][bucket] - acc.psqt[opp][bucket]) / 2;
-    const std::int32_t internalStm = (psqtVal + posVal) / OutputScale;
-
-    // Convert Stockfish internal value to centipawns and orient for White.
-    const int cpStm = (internalStm * 100) / PawnValueInternal;
-    return (stm == HeuristicSearch::White) ? cpStm : -cpStm;
+    return scaleNnueToCentipawns(pos, acc, stm, bucket, posVal);
 }
 
 int Network::evaluateBoard(const HeuristicSearch::FastBoard &pos) const {
@@ -2816,10 +3214,7 @@ int Network::evaluateBoardWithBackend(const HeuristicSearch::FastBoard &pos,
         break;
     }
 
-    const std::int32_t psqtVal = (acc.psqt[stm][bucket] - acc.psqt[opp][bucket]) / 2;
-    const std::int32_t internalStm = (psqtVal + posVal) / OutputScale;
-    const int cpStm = (internalStm * 100) / PawnValueInternal;
-    return (stm == HeuristicSearch::White) ? cpStm : -cpStm;
+    return scaleNnueToCentipawns(pos, acc, stm, bucket, posVal);
 }
 
 DirtyUpdate buildDirtyUpdate(HeuristicSearch::FastMove move,
