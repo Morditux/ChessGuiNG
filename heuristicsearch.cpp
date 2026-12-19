@@ -1704,6 +1704,15 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
     FastMove bestMove = NoFastMove;
     bool anyLegal = false;
     bool betaCutoff = false;
+    CheckInfo ci{};
+    bool ciReady = false;
+    auto ensureCheckInfo = [&]() -> const CheckInfo & {
+        if (!ciReady) {
+            ci = pos.computeCheckInfo();
+            ciReady = true;
+        }
+        return ci;
+    };
     const int standPatBaseline = best;
     const bool allowDeltaPruning =
         !inCheck && pos.hasNonPawnMaterial(side) &&
@@ -1768,7 +1777,8 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
         int quietChecksSearched = 0;
 
         auto tryQuietCheck = [&](FastMove move) -> bool {
-            if (!pos.givesCheck(move) || !pos.isLegalMove(move, qcs) ||
+            if (!pos.givesCheck(move, ensureCheckInfo()) ||
+                !pos.isLegalMove(move, qcs) ||
                 !seeGe(pos, move, 0)) {
                 return false;
             }
@@ -2097,6 +2107,15 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
             : 0;
     const std::size_t pawnHistIdx =
         static_cast<std::size_t>(pos.pawnHash & PawnHistMask);
+    CheckInfo ci{};
+    bool ciReady = false;
+    auto ensureCheckInfo = [&]() -> const CheckInfo & {
+        if (!ciReady) {
+            ci = pos.computeCheckInfo();
+            ciReady = true;
+        }
+        return ci;
+    };
     int best = -SearchInfinity;
     FastMove bestMove = NoFastMove;
     bool anyLegal = false;
@@ -2141,7 +2160,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         bool moveGivesCheck = false;
         auto ensureGivesCheck = [&]() {
             if (!checkedGivesCheck) {
-                moveGivesCheck = pos.givesCheck(move);
+                moveGivesCheck = pos.givesCheck(move, ensureCheckInfo());
                 checkedGivesCheck = true;
             }
             return moveGivesCheck;
@@ -2255,6 +2274,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
             }
         }
 
+        const bool moveIsCheck = ensureGivesCheck();
         FastUndo undo;
         pos.makeMoveUnchecked(move, undo, /*updatePawnHash=*/true);
         if (useTable) {
@@ -2265,9 +2285,8 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         state.prevToSq[ply] = static_cast<int8_t>(to);
 
         const Bitboard childCheckers =
-            (checkedGivesCheck && !moveGivesCheck) ? Bitboard{0}
-                                                   : pos.computeCheckers();
-        const bool givesCheck = childCheckers != 0;
+            moveIsCheck ? pos.computeCheckers() : Bitboard{0};
+        const bool givesCheck = moveIsCheck;
 
         int extension = singularExtension;
         int nextExt = extensionsUsed;

@@ -783,10 +783,47 @@ bool FastBoard::isLegalMove(FastMove move, const CheckState &cs) const {
 }
 
 bool FastBoard::givesCheck(FastMove move) const {
+    const CheckInfo ci = computeCheckInfo();
+    return givesCheck(move, ci);
+}
+
+CheckInfo FastBoard::computeCheckInfo() const {
+    CheckInfo ci;
     const FastColor us = static_cast<FastColor>(sideToMove);
     const FastColor them = oppositeColor(us);
     const int enemyKSq = kingSq[them];
+    ci.enemyKingSq = enemyKSq;
     if (enemyKSq >= 64) {
+        return ci;
+    }
+
+    const Bitboard occ = occupancy();
+    ci.checkSquares[Pawn] = g_attackTables.pawn[them][enemyKSq];
+    ci.checkSquares[Knight] = g_attackTables.knight[enemyKSq];
+    ci.checkSquares[Bishop] = bishopAttacks(enemyKSq, occ);
+    ci.checkSquares[Rook] = rookAttacks(enemyKSq, occ);
+    ci.checkSquares[Queen] = ci.checkSquares[Bishop] | ci.checkSquares[Rook];
+
+    const Bitboard ourBB = byColor[us];
+    const Bitboard queens = byType[Queen];
+    const Bitboard ourDiag = ourBB & (byType[Bishop] | queens);
+    const Bitboard ourOrtho = ourBB & (byType[Rook] | queens);
+    Bitboard snipers =
+        (g_attackTables.pseudoBishop[enemyKSq] & ourDiag) |
+        (g_attackTables.pseudoRook[enemyKSq] & ourOrtho);
+    while (snipers != 0) {
+        const int sniperSq = popLsb(snipers);
+        const Bitboard blockers =
+            g_attackTables.betweenBB[enemyKSq][sniperSq] & occ;
+        if ((blockers & (blockers - 1)) == 0) {
+            ci.blockersForEnemyKing |= blockers & ourBB;
+        }
+    }
+    return ci;
+}
+
+bool FastBoard::givesCheck(FastMove move, const CheckInfo &ci) const {
+    if (ci.enemyKingSq >= 64) {
         return false;
     }
 
@@ -795,91 +832,69 @@ bool FastBoard::givesCheck(FastMove move) const {
     const FastPiece movedPt = pieceByteType(board[from]);
     const FastPiece promo = movePromo(move);
     const FastPiece landPt = (promo != NoPiece) ? promo : movedPt;
-    const Bitboard occ = occupancy();
     const Bitboard fromBit = squareBB(from);
     const Bitboard toBit = squareBB(to);
 
-    // 1. Direct check from the landing square.
-    switch (landPt) {
-    case Pawn:
-        if ((g_attackTables.pawn[them][enemyKSq] & toBit) != 0) {
-            return true;
-        }
-        break;
-    case Knight:
-        if ((g_attackTables.knight[enemyKSq] & toBit) != 0) {
-            return true;
-        }
-        break;
-    case Bishop:
-        if ((g_attackTables.pseudoBishop[enemyKSq] & toBit) != 0 &&
-            (g_attackTables.betweenBB[enemyKSq][to] & (occ ^ fromBit)) == 0) {
-            return true;
-        }
-        break;
-    case Rook:
-        if ((g_attackTables.pseudoRook[enemyKSq] & toBit) != 0 &&
-            (g_attackTables.betweenBB[enemyKSq][to] & (occ ^ fromBit)) == 0) {
-            return true;
-        }
-        break;
-    case Queen:
-        if (((g_attackTables.pseudoBishop[enemyKSq] |
-              g_attackTables.pseudoRook[enemyKSq]) &
-             toBit) != 0 &&
-            (g_attackTables.betweenBB[enemyKSq][to] & (occ ^ fromBit)) == 0) {
-            return true;
-        }
-        break;
-    case King:
-        break;
-    case NoPiece:
+    // 1. Direct check from the landing square (O(1) bitboard test).
+    if (landPt < King && (ci.checkSquares[landPt] & toBit) != 0) {
+        return true;
+    }
+
+    // 2. Discovered check when moving a piece off a sniper ray to the enemy king.
+    if ((ci.blockersForEnemyKing & fromBit) != 0 &&
+        (g_attackTables.lineBB[ci.enemyKingSq][from] & toBit) == 0) {
+        return true;
+    }
+
+    // Fast exit for standard (non-promotion, non-EP, non-castling) moves.
+    const bool isEp = (movedPt == Pawn && to == epSquare);
+    const bool isCastle =
+        (movedPt == King && std::abs((to & 7) - (from & 7)) == 2);
+    if (promo == NoPiece && !isEp && !isCastle) {
         return false;
     }
 
-    // 2. Discovered check by vacating `from` (or the captured EP pawn square).
-    const Bitboard ourBB = byColor[us];
-    const Bitboard queens = byType[Queen];
-    const Bitboard ourDiag = ourBB & (byType[Bishop] | queens);
-    const Bitboard ourOrtho = ourBB & (byType[Rook] | queens);
+    const FastColor us = static_cast<FastColor>(sideToMove);
+    const Bitboard occ = occupancy();
 
-    const Bitboard diagRay = g_attackTables.pseudoBishop[enemyKSq];
-    const Bitboard orthoRay = g_attackTables.pseudoRook[enemyKSq];
-    if (((diagRay | orthoRay) & fromBit) != 0 &&
-        (g_attackTables.lineBB[enemyKSq][from] & toBit) == 0) {
-        const Bitboard occAfter = (occ ^ fromBit) | toBit;
-        if ((diagRay & fromBit) != 0) {
-            const Bitboard diagCand = ourDiag & ~fromBit;
-            if ((diagRay & diagCand) != 0 &&
-                (bishopAttacks(enemyKSq, occAfter) & diagCand) != 0) {
-                return true;
-            }
-        } else {
-            const Bitboard orthoCand = ourOrtho & ~fromBit;
-            if ((orthoRay & orthoCand) != 0 &&
-                (rookAttacks(enemyKSq, occAfter) & orthoCand) != 0) {
-                return true;
-            }
-        }
-    }
-
-    if (movedPt == Pawn && to == epSquare) {
-        const int capSq = to + (us == White ? 8 : -8);
-        const Bitboard occAfter = (occ ^ fromBit ^ squareBB(capSq)) | toBit;
-        if (((g_attackTables.pseudoBishop[enemyKSq] & ourDiag) != 0 &&
-             (bishopAttacks(enemyKSq, occAfter) & ourDiag) != 0) ||
-            ((g_attackTables.pseudoRook[enemyKSq] & ourOrtho) != 0 &&
-             (rookAttacks(enemyKSq, occAfter) & ourOrtho) != 0)) {
+    // Rare promotion check where the promoting pawn itself blocked the ray.
+    if (promo == Bishop || promo == Rook || promo == Queen) {
+        const Bitboard ray =
+            promo == Bishop
+                ? g_attackTables.pseudoBishop[ci.enemyKingSq]
+                : (promo == Rook
+                       ? g_attackTables.pseudoRook[ci.enemyKingSq]
+                       : (g_attackTables.pseudoBishop[ci.enemyKingSq] |
+                          g_attackTables.pseudoRook[ci.enemyKingSq]));
+        if ((ray & toBit) != 0 &&
+            (g_attackTables.betweenBB[ci.enemyKingSq][to] & (occ ^ fromBit)) ==
+                0) {
             return true;
         }
     }
 
-    // 3. Castling rook check.
-    if (movedPt == King && std::abs((to & 7) - (from & 7)) == 2) {
+    // Rare en passant discovered check (vacating two squares simultaneously).
+    if (isEp) {
+        const int capSq = to + (us == White ? 8 : -8);
+        const Bitboard ourBB = byColor[us];
+        const Bitboard queens = byType[Queen];
+        const Bitboard ourDiag = ourBB & (byType[Bishop] | queens);
+        const Bitboard ourOrtho = ourBB & (byType[Rook] | queens);
+        const Bitboard occAfter = (occ ^ fromBit ^ squareBB(capSq)) | toBit;
+        if (((g_attackTables.pseudoBishop[ci.enemyKingSq] & ourDiag) != 0 &&
+             (bishopAttacks(ci.enemyKingSq, occAfter) & ourDiag) != 0) ||
+            ((g_attackTables.pseudoRook[ci.enemyKingSq] & ourOrtho) != 0 &&
+             (rookAttacks(ci.enemyKingSq, occAfter) & ourOrtho) != 0)) {
+            return true;
+        }
+    }
+
+    // Rare castling rook check.
+    if (isCastle) {
         const int rookTo = (from & 56) + ((to & 7) > (from & 7) ? 5 : 3);
         const Bitboard rookToBit = squareBB(rookTo);
-        if ((g_attackTables.pseudoRook[enemyKSq] & rookToBit) != 0 &&
-            (g_attackTables.betweenBB[enemyKSq][rookTo] &
+        if ((g_attackTables.pseudoRook[ci.enemyKingSq] & rookToBit) != 0 &&
+            (g_attackTables.betweenBB[ci.enemyKingSq][rookTo] &
              ((occ ^ fromBit) | toBit)) == 0) {
             return true;
         }
@@ -1384,7 +1399,7 @@ void FastBoard::makeMoveUnchecked(FastMove move, FastUndo &undo,
     undo.capturedPiece = 0;
     undo.previousCastling = castling;
     undo.previousEpSquare = epSquare;
-    undo.previousHalfmoveClock = halfmoveClock;
+    undo.previousHalfmoveClock = static_cast<int16_t>(halfmoveClock);
     undo.previousHash = hash;
     undo.previousPawnHash = pawnHash;
     undo.previousNonPawnHash = nonPawnHash;

@@ -283,6 +283,55 @@ elseif (_chessgui_cpu_arch STREQUAL "native")
     else()
         target_compile_options(chesscore PUBLIC -march=native)
     endif()
+    if (NOT CHESSGUI_USE_PEXT AND NOT CMAKE_CROSSCOMPILING AND
+        CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X64")
+        include(CheckCXXSourceRuns)
+        set(_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
+        if (MSVC)
+            set(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} /arch:AVX2")
+        else()
+            set(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} -march=native")
+        endif()
+        check_cxx_source_runs("
+            #include <cstdint>
+            #ifdef _MSC_VER
+            #include <intrin.h>
+            #else
+            #include <cpuid.h>
+            #endif
+            static void leaf(uint32_t l, uint32_t s, uint32_t &a, uint32_t &b, uint32_t &c, uint32_t &d) {
+            #ifdef _MSC_VER
+                int r[4] = {}; __cpuidex(r, (int)l, (int)s);
+                a = r[0]; b = r[1]; c = r[2]; d = r[3];
+            #else
+                __cpuid_count(l, s, a, b, c, d);
+            #endif
+            }
+            int main() {
+                uint32_t a,b,c,d;
+                leaf(0,0,a,b,c,d);
+                if (a < 7) return 1;
+                bool intel = (b==0x756E6547u && d==0x49656E69u && c==0x6C65746Eu);
+                bool amd = (b==0x68747541u && d==0x69746E65u && c==0x444D4163u);
+                leaf(7,0,a,b,c,d);
+                if ((b & (1u << 8)) == 0) return 1;
+                if (intel) return 0;
+                if (amd) {
+                    leaf(1,0,a,b,c,d);
+                    uint32_t baseFam = (a >> 8) & 0xFu;
+                    uint32_t extFam = (a >> 20) & 0xFFu;
+                    uint32_t fam = baseFam == 0xFu ? (baseFam + extFam) : baseFam;
+                    return fam >= 0x19u ? 0 : 1;
+                }
+                return 1;
+            }
+        " _chessgui_native_fast_pext)
+        set(CMAKE_REQUIRED_FLAGS "${_saved_req_flags}")
+        if (_chessgui_native_fast_pext)
+            target_compile_definitions(chesscore PUBLIC CHESSGUI_USE_PEXT=1)
+            message(STATUS "CHESSGUI_CPU_ARCH=native: fast BMI2 PEXT detected, enabling CHESSGUI_USE_PEXT")
+        endif()
+    endif()
 elseif (NOT _chessgui_cpu_arch STREQUAL "portable")
     message(FATAL_ERROR
             "Unsupported CHESSGUI_CPU_ARCH='${CHESSGUI_CPU_ARCH}'. "

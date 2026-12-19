@@ -246,17 +246,24 @@ struct CheckState {
     Bitboard pinned = 0;
 };
 
+struct CheckInfo {
+    std::array<Bitboard, 6> checkSquares{}; // Indexed by FastPiece (Pawn..Queen)
+    Bitboard blockersForEnemyKing = 0;
+    int enemyKingSq = 64;
+};
+
 struct FastUndo {
+    quint64 previousHash = 0;
+    quint64 previousPawnHash = 0;
+    std::array<quint64, 2> previousNonPawnHash{};
+    int16_t previousHalfmoveClock = 0;
     uint8_t movedPiece = 0;
     uint8_t capturedPiece = 0;
     uint8_t previousCastling = 0;
     int8_t previousEpSquare = -1;
-    int previousHalfmoveClock = 0;
-    quint64 previousHash = 0;
-    quint64 previousPawnHash = 0;
-    std::array<quint64, 2> previousNonPawnHash{};
-    std::array<int, 2> previousNonPawnCount{};
+    std::array<uint8_t, 2> previousNonPawnCount{};
 };
+static_assert(sizeof(FastUndo) <= 40, "FastUndo should stay compact (<= 40 bytes)");
 
 struct FastNullUndo {
     int8_t previousEpSquare = -1;
@@ -272,7 +279,7 @@ struct FastBoard {
     uint8_t castling = NoCastling;
     int8_t epSquare = -1;
     int halfmoveClock = 0;
-    std::array<int, 2> nonPawnCount{0, 0};
+    std::array<uint8_t, 2> nonPawnCount{0, 0};
     quint64 hash = 0;
     quint64 pawnHash = 0;
     std::array<quint64, 2> nonPawnHash{};
@@ -314,9 +321,11 @@ struct FastBoard {
     [[nodiscard]] Bitboard computeCheckers() const;
     [[nodiscard]] Bitboard computePinned(Bitboard checkers) const;
     [[nodiscard]] CheckState computeCheckState() const;
+    [[nodiscard]] CheckInfo computeCheckInfo() const;
     [[nodiscard]] bool isPseudoLegalMove(FastMove move) const;
     [[nodiscard]] bool isLegalMove(FastMove move, const CheckState &cs) const;
     [[nodiscard]] bool givesCheck(FastMove move) const;
+    [[nodiscard]] bool givesCheck(FastMove move, const CheckInfo &ci) const;
 
     int generatePseudoLegalMoves(FastMove *moves) const;
     int generateTacticalMoves(FastMove *moves) const;

@@ -304,6 +304,7 @@ private slots:
     void testConcurrentClearAndSetParams();
     void testQuietCheckAtQuiescenceHorizon();
     void testNonPawnHashAndCuckooCycle();
+    void testCheckInfoMatchesGivesCheck();
 };
 
 void HeuristicEvalTest::testInitialPositionIsBalanced() {
@@ -2572,7 +2573,7 @@ void HeuristicEvalTest::testFastBoardPerftAndIncrementalState() {
 
         std::array<Bitboard, 2> byColor{};
         std::array<Bitboard, 7> byType{};
-        std::array<int, 2> nonPawn{0, 0};
+        std::array<uint8_t, 2> nonPawn{0, 0};
         for (int sq = 0; sq < 64; ++sq) {
             const uint8_t b = pos.board[sq];
             if (b == 0) {
@@ -3160,6 +3161,40 @@ void HeuristicEvalTest::testNonPawnHashAndCuckooCycle() {
     QVERIFY(gfb.makeMove(toFastMove(*e7e5), undo));
     keys[++idx] = gfb.repetitionHash();
     QVERIFY(!gfb.hasGameCycle(keys, idx, 0));
+}
+
+void HeuristicEvalTest::testCheckInfoMatchesGivesCheck() {
+    using namespace HeuristicSearch;
+    const QStringList fens = {
+        QStringLiteral("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"),
+        QStringLiteral("8/1P6/8/8/8/8/8/1k4K1 w - - 0 1"), // b7->b8=Q gives check along file b
+        QStringLiteral("8/2p5/3p4/KP5r/1R2Pp1k/8/6P1/8 b - e3 0 1"), // EP discovered check case
+        QStringLiteral("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1"), // castling checks
+        QStringLiteral("4k3/8/8/8/4B3/8/8/4K3 w - - 0 1"),
+        QStringLiteral("rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8"),
+    };
+    for (const QString &fen : fens) {
+        Rules rules;
+        QVERIFY2(rules.loadFen(fen), qPrintable(fen));
+        FastBoard fb = FastBoard::fromRules(rules);
+        const CheckInfo ci = fb.computeCheckInfo();
+        FastMove moves[MaxMoves];
+        const int count = fb.generatePseudoLegalMoves(moves);
+        for (int i = 0; i < count; ++i) {
+            const bool predicted = fb.givesCheck(moves[i], ci);
+            FastUndo undo;
+            if (!fb.makeMove(moves[i], undo)) {
+                continue;
+            }
+            const bool actual = fb.computeCheckers() != 0;
+            fb.unmakeMove(moves[i], undo);
+            QVERIFY2(predicted == actual,
+                     qPrintable(QStringLiteral("Mismatch on %1 move %2: pred=%3 act=%4")
+                                    .arg(fen, Rules::toUci(toRulesMove(moves[i])))
+                                    .arg(predicted)
+                                    .arg(actual)));
+        }
+    }
 }
 
 QTEST_MAIN(HeuristicEvalTest)
