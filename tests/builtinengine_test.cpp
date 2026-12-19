@@ -11,6 +11,7 @@
 #include "appconfig.h"
 #include "builtinengine.h"
 #include "builtinenginedialog.h"
+#include "builtinengineworker.h"
 #include "engineoutputwidget.h"
 #include "gamecontroller.h"
 #include "heuristiceval.h"
@@ -334,6 +335,61 @@ private slots:
             MainWindow reopened(nullptr, configPath);
             QTRY_VERIFY_WITH_TIMEOUT(reopened.gameController()->isEngineConnected(), 2000);
             QVERIFY(reopened.gameController()->isUsingBuiltinEngine());
+        }
+    }
+
+    void testGoNodesAndPonderAndStrongClock() {
+        // Strong mode scales past the old 2500/5000 ms caps on long clocks.
+        const auto longCfg = BuiltinEngineWorker::configForDifficulty(
+            ComputerGameSettings::BuiltinDifficulty::Strong, 600000, 5000);
+        QVERIFY(longCfg.softMilliseconds > 2500);
+        QVERIFY(longCfg.maxMilliseconds > 5000);
+        QVERIFY(longCfg.maxMilliseconds <= 600000 / 4);
+
+        // Short clock still stays bounded by remaining / 4.
+        const auto shortCfg = BuiltinEngineWorker::configForDifficulty(
+            ComputerGameSettings::BuiltinDifficulty::Strong, 800, 0);
+        QVERIFY(shortCfg.maxMilliseconds <= 200);
+        QVERIFY(shortCfg.softMilliseconds <= shortCfg.maxMilliseconds);
+
+        // Hash ceiling raised to 4096 MB in AppConfig and BuiltinEngine.
+        QCOMPARE(BuiltinEngine::MaxHashMegabytes, 4096);
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        AppConfig config(tempDir.filePath(QStringLiteral("chessGui.conf")));
+        config.setBuiltinHashMb(1024);
+        QCOMPARE(config.builtinHashMb(), 1024);
+        config.setBuiltinHashMb(99999);
+        QCOMPARE(config.builtinHashMb(), 4096);
+
+        BuiltinEngine engine;
+        engine.setThreads(1);
+        QVERIFY(engine.startEngine());
+        QTRY_COMPARE_WITH_TIMEOUT(engine.state(), EngineBackend::State::Ready, 2000);
+
+        // Verify go nodes <N> completes cleanly.
+        {
+            QSignalSpy bestMoveSpy(&engine, &EngineBackend::bestMoveReceived);
+            engine.sendPosition();
+            engine.sendRawCommand(QStringLiteral("go nodes 2000"));
+            QTRY_VERIFY_WITH_TIMEOUT(bestMoveSpy.count() >= 1, 5000);
+            const QString best = bestMoveSpy.last().at(0).toString();
+            QVERIFY(!best.isEmpty() && best != QStringLiteral("(none)"));
+        }
+
+        // Verify go ponder keeps running until ponderhit triggers the clock.
+        {
+            QSignalSpy analysisSpy(&engine, &EngineBackend::analysisUpdated);
+            QSignalSpy bestMoveSpy(&engine, &EngineBackend::bestMoveReceived);
+            engine.sendPosition();
+            engine.sendRawCommand(
+                QStringLiteral("go ponder wtime 400 btime 400 winc 0 binc 0"));
+            QTRY_VERIFY_WITH_TIMEOUT(analysisSpy.count() >= 1, 5000);
+            QCOMPARE(bestMoveSpy.count(), 0);
+            engine.sendRawCommand(QStringLiteral("ponderhit"));
+            QTRY_VERIFY_WITH_TIMEOUT(bestMoveSpy.count() >= 1, 5000);
+            const QString best = bestMoveSpy.last().at(0).toString();
+            QVERIFY(!best.isEmpty() && best != QStringLiteral("(none)"));
         }
     }
 };

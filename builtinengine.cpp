@@ -29,11 +29,13 @@ struct SearchJob {
     QString initialFen;
     QStringList moves;
     int maxDepth = MaxAnalysisDepth;
+    qint64 maxNodes = 0;
     int softMilliseconds = 0;
     int maxMilliseconds = 0;
     int maxThreads = 0;
     int multiPv = 1;
     bool useNnue = true;
+    bool ponder = false;
 };
 
 bool replayPosition(const QString &initialFen, const QStringList &moves,
@@ -134,6 +136,9 @@ void BuiltinEngine::ensureWorkerStarted() {
 
 void BuiltinEngine::cancelActiveSearch() {
     ++activeSearchId_;
+    activePonder_ = false;
+    pendingPonderMaxMs_ = 0;
+    activePonderDeadlineNs_.reset();
     if (activeCancelFlag_ != nullptr) {
         activeCancelFlag_->store(true, std::memory_order_relaxed);
         activeCancelFlag_.reset();
@@ -289,6 +294,21 @@ void BuiltinEngine::transmitUciCommand(const QString &command) {
     } else if (trimmed == QStringLiteral("stop")) {
         if (activeCancelFlag_ != nullptr) {
             activeCancelFlag_->store(true, std::memory_order_relaxed);
+        }
+    } else if (trimmed == QStringLiteral("ponderhit")) {
+        if (activePonder_) {
+            activePonder_ = false;
+            if (activePonderDeadlineNs_ != nullptr && pendingPonderMaxMs_ > 0) {
+                const qint64 deadlineNs =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        (std::chrono::steady_clock::now() +
+                         std::chrono::milliseconds(pendingPonderMaxMs_))
+                            .time_since_epoch())
+                        .count();
+                activePonderDeadlineNs_->store(deadlineNs,
+                                               std::memory_order_relaxed);
+            }
+            pendingPonderMaxMs_ = 0;
         }
     } else if (trimmed == QStringLiteral("quit")) {
         cancelActiveSearch();
@@ -450,6 +470,14 @@ void BuiltinEngine::handleGoCommand(const QString &command) {
             if (ok && d > 0) {
                 job.maxDepth = std::clamp(d, 1, MaxAnalysisDepth);
             }
+        } else if (tok == QStringLiteral("nodes") && i + 1 < tokens.size()) {
+            bool ok = false;
+            const qint64 n = tokens[++i].toLongLong(&ok);
+            if (ok && n > 0) {
+                job.maxNodes = n;
+            }
+        } else if (tok == QStringLiteral("ponder")) {
+            job.ponder = true;
         } else if (tok == QStringLiteral("infinite")) {
             job.maxDepth = MaxAnalysisDepth;
         } else if (tok == QStringLiteral("movetime") && i + 1 < tokens.size()) {
@@ -497,17 +525,21 @@ void BuiltinEngine::handleGoCommand(const QString &command) {
         const auto cfg = BuiltinEngineWorker::configForDifficulty(
             ComputerGameSettings::BuiltinDifficulty::Strong,
             remaining, increment);
-        job.maxDepth = cfg.maxDepth;
+        job.maxDepth = job.ponder ? MaxAnalysisDepth : cfg.maxDepth;
         job.softMilliseconds = cfg.softMilliseconds;
         job.maxMilliseconds = cfg.maxMilliseconds;
     }
 
     auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    auto ponderDeadlineNs = std::make_shared<std::atomic<qint64>>(0);
     activeCancelFlag_ = cancelFlag;
+    activePonderDeadlineNs_ = ponderDeadlineNs;
+    activePonder_ = job.ponder;
+    pendingPonderMaxMs_ = job.ponder ? job.maxMilliseconds : 0;
 
     QMetaObject::invokeMethod(
         worker_,
-        [this, job, cancelFlag]() {
+        [this, job, cancelFlag, ponderDeadlineNs]() {
             const quint64 searchId = job.searchId;
             auto postInfo = [this, searchId](const QString &line) {
                 QMetaObject::invokeMethod(
@@ -551,13 +583,26 @@ void BuiltinEngine::handleGoCommand(const QString &command) {
             }
 
             HeuristicEval::SearchLimits limits;
-            limits.softMilliseconds = job.softMilliseconds;
-            limits.maxMilliseconds = job.maxMilliseconds;
+            limits.maxNodes = job.maxNodes;
+            limits.softMilliseconds = job.ponder ? 0 : job.softMilliseconds;
+            limits.maxMilliseconds = job.ponder ? 0 : job.maxMilliseconds;
             limits.maxThreads = job.maxThreads;
             limits.multiPv = job.multiPv;
             limits.useNnue = job.useNnue;
-            limits.shouldStop = [cancelFlag]() {
-                return cancelFlag->load(std::memory_order_relaxed);
+            limits.shouldStop = [cancelFlag, ponderDeadlineNs]() {
+                if (cancelFlag->load(std::memory_order_relaxed)) {
+                    return true;
+                }
+                const qint64 deadlineNs =
+                    ponderDeadlineNs->load(std::memory_order_relaxed);
+                if (deadlineNs > 0) {
+                    const qint64 nowNs =
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+                    return nowNs >= deadlineNs;
+                }
+                return false;
             };
 
             bool emittedAnyInfo = false;
@@ -641,6 +686,9 @@ void BuiltinEngine::onWorkerSearchFinished(quint64 searchId,
         return;
     }
     activeCancelFlag_.reset();
+    activePonderDeadlineNs_.reset();
+    activePonder_ = false;
+    pendingPonderMaxMs_ = 0;
 
     QString line = QStringLiteral("bestmove %1").arg(bestMove);
     if (!ponder.isEmpty()) {

@@ -77,67 +77,80 @@ int valueFromTable(int value, int ply) {
 }
 
 // ---------------------------------------------------------------------------
-// 4-way bucketed lockless transposition table (64-byte cache-line buckets).
+// 6-way compact lockless transposition table (64-byte cache-line buckets:
+// 6 x 10-byte slots + 4-byte pad = +50% capacity vs 4-way 16-byte slots,
+// naturally aligned with only 2 atomic ops per slot and zero cross-bucket
+// false sharing).
 // ---------------------------------------------------------------------------
 
-struct TtEntry {
-    std::atomic<quint64> keyWord{0};
-    std::atomic<quint64> data{0};
-};
+constexpr int TtBucketWays = 6;
+constexpr int MaxTtMegabytes = 4096;
 
 struct alignas(64) TtBucket {
-    std::array<TtEntry, 4> entries{};
+    std::atomic<uint64_t> data[TtBucketWays]{};  // 48 bytes (8-byte aligned)
+    std::atomic<uint16_t> key16[TtBucketWays]{}; // 12 bytes (2-byte aligned)
+    uint32_t pad = 0;                            //  4 bytes
 };
 
-static_assert(sizeof(TtBucket) == 64, "TtBucket must fit in a 64-byte cache line");
+static_assert(sizeof(TtBucket) == 64,
+              "TtBucket must fit in a 64-byte cache line (6 x 10-byte slots + 4-byte pad)");
 
-quint64 packEntry(int score, int staticEval, int depth, int flag, bool ttPv,
-                  uint8_t generation, FastMove move) {
-    const quint64 scoreBits =
-        static_cast<quint64>(static_cast<uint16_t>(static_cast<int16_t>(
+inline uint16_t ttKeyTag(quint64 key) {
+    return static_cast<uint16_t>(key >> 48);
+}
+
+inline uint16_t ttDataFold16(uint64_t data) {
+    return static_cast<uint16_t>(data ^ (data >> 16) ^ (data >> 32) ^
+                                 (data >> 48));
+}
+
+inline uint64_t packEntry(int score, int staticEval, int depth, int flag,
+                          bool ttPv, uint8_t generation, FastMove move) {
+    const uint64_t scoreBits =
+        static_cast<uint64_t>(static_cast<uint16_t>(static_cast<int16_t>(
             std::clamp(score, -32000, 32000))));
     const int16_t packedEval =
         (staticEval == TtNoEval)
             ? TtNoEval
             : static_cast<int16_t>(std::clamp(staticEval, -32000, 32000));
-    const quint64 evalBits =
-        static_cast<quint64>(static_cast<uint16_t>(packedEval));
-    const quint64 moveBits = static_cast<quint64>(move);
-    const quint64 depthBits =
-        static_cast<quint64>(std::clamp(depth + 65, 0, 255));
-    const quint64 flagBits = static_cast<quint64>(flag & 0x3);
-    const quint64 pvBit = ttPv ? 1ULL : 0ULL;
-    const quint64 genBits = static_cast<quint64>(generation & 0x1F);
+    const uint64_t evalBits =
+        static_cast<uint64_t>(static_cast<uint16_t>(packedEval));
+    const uint64_t moveBits = static_cast<uint64_t>(move);
+    const uint64_t depthBits =
+        static_cast<uint64_t>(std::clamp(depth + 65, 0, 255));
+    const uint64_t flagBits = static_cast<uint64_t>(flag & 0x3);
+    const uint64_t pvBit = ttPv ? 1ULL : 0ULL;
+    const uint64_t genBits = static_cast<uint64_t>(generation & 0x1F);
     return scoreBits | (evalBits << 16) | (moveBits << 32) |
            (depthBits << 48) | (flagBits << 56) | (pvBit << 58) |
            (genBits << 59);
 }
 
-inline int unpackScore(quint64 data) {
+inline int unpackScore(uint64_t data) {
     return static_cast<int>(static_cast<int16_t>(data & 0xFFFFu));
 }
 
-inline int unpackStaticEval(quint64 data) {
+inline int unpackStaticEval(uint64_t data) {
     return static_cast<int>(static_cast<int16_t>((data >> 16) & 0xFFFFu));
 }
 
-inline FastMove unpackMove(quint64 data) {
+inline FastMove unpackMove(uint64_t data) {
     return static_cast<FastMove>((data >> 32) & 0xFFFFu);
 }
 
-inline int unpackDepth(quint64 data) {
+inline int unpackDepth(uint64_t data) {
     return static_cast<int>((data >> 48) & 0xFFu) - 65;
 }
 
-inline int unpackFlag(quint64 data) {
+inline int unpackFlag(uint64_t data) {
     return static_cast<int>((data >> 56) & 0x3u);
 }
 
-inline bool unpackTtPv(quint64 data) {
+inline bool unpackTtPv(uint64_t data) {
     return ((data >> 58) & 0x1u) != 0;
 }
 
-inline uint8_t unpackGeneration(quint64 data) {
+inline uint8_t unpackGeneration(uint64_t data) {
     return static_cast<uint8_t>((data >> 59) & 0x1Fu);
 }
 
@@ -285,7 +298,7 @@ public:
     }
 
     void resizeMegabytes(int megabytes) {
-        const int clamped = std::clamp(megabytes, 4, 256);
+        const int clamped = std::clamp(megabytes, 4, MaxTtMegabytes);
         g_ttMegabytes.store(clamped, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(mutex_);
         retireCurrentLocked();
@@ -320,12 +333,13 @@ private:
         int mb = g_ttMegabytes.load(std::memory_order_relaxed);
         if (const char *envMb = std::getenv("CHESSGUI_TT_MB")) {
             const int parsed = std::atoi(envMb);
-            if (parsed >= 4 && parsed <= 256) {
+            if (parsed >= 4 && parsed <= MaxTtMegabytes) {
                 mb = parsed;
             }
         }
         const std::size_t bytes =
-            static_cast<std::size_t>(std::clamp(mb, 4, 256)) * 1024 * 1024;
+            static_cast<std::size_t>(std::clamp(mb, 4, MaxTtMegabytes)) *
+            1024ULL * 1024ULL;
         const std::size_t rawBuckets =
             std::max<std::size_t>(std::size_t{1} << 15, bytes / sizeof(TtBucket));
         return std::bit_floor(rawBuckets);
@@ -580,11 +594,16 @@ bool probeTable(const SearchState &state, quint64 key, int ply, int depth,
     }
 
     const TtBucket &bucket = state.table[key & state.tableMask];
-    for (int i = 0; i < 4; ++i) {
-        const quint64 data = bucket.entries[i].data.load(std::memory_order_relaxed);
-        const quint64 keyWord = bucket.entries[i].keyWord.load(std::memory_order_relaxed);
+    const uint16_t tag = ttKeyTag(key);
+    for (int i = 0; i < TtBucketWays; ++i) {
+        const uint64_t data = bucket.data[i].load(std::memory_order_relaxed);
         const int flag = unpackFlag(data);
-        if (flag == TtEmpty || (keyWord ^ data) != key) {
+        if (flag == TtEmpty) {
+            return false;
+        }
+        const uint16_t storedKey =
+            bucket.key16[i].load(std::memory_order_relaxed);
+        if (static_cast<uint16_t>(storedKey ^ ttDataFold16(data)) != tag) {
             continue;
         }
 
@@ -633,30 +652,27 @@ void storeTable(SearchState &state, quint64 key, int depth, int score,
         return;
     }
     TtBucket &bucket = state.table[key & state.tableMask];
-    const quint64 expectedBucket = key & state.tableMask;
+    const uint16_t tag = ttKeyTag(key);
 
     int replaceIdx = 0;
     int minPriority = std::numeric_limits<int>::max();
     bool foundEmptySlot = false;
 
-    for (int i = 0; i < 4; ++i) {
-        const quint64 storedData =
-            bucket.entries[i].data.load(std::memory_order_relaxed);
-        const quint64 storedKeyWord =
-            bucket.entries[i].keyWord.load(std::memory_order_relaxed);
+    for (int i = 0; i < TtBucketWays; ++i) {
+        const uint64_t storedData =
+            bucket.data[i].load(std::memory_order_relaxed);
         const int slotFlag = unpackFlag(storedData);
-        const quint64 recoveredKey = storedKeyWord ^ storedData;
-        const bool isTorn =
-            slotFlag != TtEmpty && ((recoveredKey & state.tableMask) != expectedBucket);
-
-        if (slotFlag == TtEmpty || isTorn) {
+        if (slotFlag == TtEmpty) {
             replaceIdx = i;
             foundEmptySlot = true;
             break;
         }
 
-        if (recoveredKey == key) {
-            FastMove moveToStore =
+        const uint16_t storedKey =
+            bucket.key16[i].load(std::memory_order_relaxed);
+        if (static_cast<uint16_t>(storedKey ^ ttDataFold16(storedData)) ==
+            tag) {
+            const FastMove moveToStore =
                 move != NoFastMove ? move : unpackMove(storedData);
             const int existingEval = unpackStaticEval(storedData);
             const int evalToStore =
@@ -676,11 +692,13 @@ void storeTable(SearchState &state, quint64 key, int depth, int score,
             const int finalFlag =
                 shouldOverwriteScore ? flag : slotFlag;
 
-            const quint64 newData =
+            const uint64_t newData =
                 packEntry(finalScore, evalToStore, finalDepth, finalFlag,
                           pvToStore, state.ttGen, moveToStore);
-            bucket.entries[i].data.store(newData, std::memory_order_relaxed);
-            bucket.entries[i].keyWord.store(key ^ newData, std::memory_order_relaxed);
+            bucket.data[i].store(newData, std::memory_order_relaxed);
+            bucket.key16[i].store(
+                static_cast<uint16_t>(tag ^ ttDataFold16(newData)),
+                std::memory_order_relaxed);
             return;
         }
 
@@ -701,10 +719,12 @@ void storeTable(SearchState &state, quint64 key, int depth, int score,
         return;
     }
 
-    const quint64 newData =
+    const uint64_t newData =
         packEntry(score, staticEval, depth, flag, ttPv, state.ttGen, move);
-    bucket.entries[replaceIdx].data.store(newData, std::memory_order_relaxed);
-    bucket.entries[replaceIdx].keyWord.store(key ^ newData, std::memory_order_relaxed);
+    bucket.data[replaceIdx].store(newData, std::memory_order_relaxed);
+    bucket.key16[replaceIdx].store(
+        static_cast<uint16_t>(tag ^ ttDataFold16(newData)),
+        std::memory_order_relaxed);
 }
 
 // ---------------------------------------------------------------------------
@@ -2418,7 +2438,8 @@ RootIterationResult searchRootIteration(FastBoard &pos,
                                         const FastMove *orderedMoves,
                                         int moveCount, int depth,
                                         int quiescenceDepth, int alpha,
-                                        int beta, SearchState &state) {
+                                        int beta, SearchState &state,
+                                        qint64 *rootMoveNodes = nullptr) {
     RootIterationResult out;
     const FastColor rootSide = static_cast<FastColor>(pos.sideToMove);
     state.rootDepth = depth;
@@ -2432,6 +2453,7 @@ RootIterationResult searchRootIteration(FastBoard &pos,
         const FastMove move = orderedMoves[i];
         const int to = moveTo(move);
         const uint8_t movedByte = pos.board[moveFrom(move)];
+        const qint64 nodesBefore = state.nodes;
         FastUndo undo;
         pos.makeMoveUnchecked(move, undo, /*updatePawnHash=*/true);
         if (state.table != nullptr) {
@@ -2455,6 +2477,9 @@ RootIterationResult searchRootIteration(FastBoard &pos,
             }
         }
         pos.unmakeMove(move, undo);
+        if (rootMoveNodes != nullptr) {
+            rootMoveNodes[move & 0x0FFFu] += (state.nodes - nodesBefore);
+        }
 
         if (state.stopped) {
             out.aborted = true;
@@ -2475,6 +2500,62 @@ RootIterationResult searchRootIteration(FastBoard &pos,
         }
     }
     return out;
+}
+
+RootIterationResult searchRootWithAspiration(FastBoard &pos,
+                                             FastMove *orderedMoves,
+                                             int moveCount, int iteration,
+                                             int quiescenceDepth,
+                                             bool hasPrevScore, int prevScore,
+                                             int initialDelta,
+                                             SearchState &state,
+                                             FastMove *swapToFrontMove = nullptr,
+                                             qint64 *rootMoveNodes = nullptr) {
+    int alpha = -SearchInfinity;
+    int beta = SearchInfinity;
+    int delta = initialDelta;
+    if (iteration >= 4 && hasPrevScore && std::abs(prevScore) < MateThreshold) {
+        alpha = std::max(-SearchInfinity, prevScore - delta);
+        beta = std::min(SearchInfinity, prevScore + delta);
+    }
+
+    RootIterationResult res;
+    while (true) {
+        if (swapToFrontMove != nullptr && *swapToFrontMove != NoFastMove) {
+            for (int i = 0; i < moveCount; ++i) {
+                if (orderedMoves[i] == *swapToFrontMove) {
+                    std::swap(orderedMoves[0], orderedMoves[i]);
+                    break;
+                }
+            }
+        }
+        res = searchRootIteration(pos, orderedMoves, moveCount, iteration,
+                                  quiescenceDepth, alpha, beta, state,
+                                  rootMoveNodes);
+        if (res.aborted) {
+            return res;
+        }
+        if (res.score <= alpha && alpha > -SearchInfinity) {
+            beta = (alpha + beta) / 2;
+            alpha = std::max(res.score - delta, -SearchInfinity);
+            delta += delta / 2 + 1;
+            if (delta >= 500) {
+                alpha = -SearchInfinity;
+                beta = SearchInfinity;
+            }
+            continue;
+        }
+        if (res.score >= beta && beta < SearchInfinity) {
+            beta = std::min(res.score + delta, SearchInfinity);
+            delta += delta / 2 + 1;
+            if (delta >= 500) {
+                alpha = -SearchInfinity;
+                beta = SearchInfinity;
+            }
+            continue;
+        }
+        return res;
+    }
 }
 
 constexpr int MaxPvPlies = 16;
@@ -2641,15 +2722,17 @@ void storeTornTransposition(quint64 key, int depth, int score, int flag,
                             const Rules::Move &otherMove) {
     TranspositionTable &table = TranspositionTable::instance();
     table.ensureForDepth(4);
-    const quint64 keyData =
+    const uint64_t keyData =
         packEntry(score, TtNoEval, depth, flag, false, table.generation(),
                   toFastMove(move));
-    const quint64 otherData =
+    const uint64_t otherData =
         packEntry(otherScore, TtNoEval, otherDepth, otherFlag, false,
                   table.generation(), toFastMove(otherMove));
     TtBucket &bucket = table.buckets()[key & table.bucketMask()];
-    bucket.entries[0].keyWord.store(key ^ keyData, std::memory_order_relaxed);
-    bucket.entries[0].data.store(otherData, std::memory_order_relaxed);
+    bucket.key16[0].store(
+        static_cast<uint16_t>(ttKeyTag(key) ^ ttDataFold16(keyData)),
+        std::memory_order_relaxed);
+    bucket.data[0].store(otherData, std::memory_order_relaxed);
 }
 
 bool probeTranspositionMove(quint64 key, Rules::Move &outMove) {
@@ -2878,6 +2961,25 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
 
     std::vector<Rules::Move> finalPv;
 
+    struct WorkerVote {
+        FastMove move = NoFastMove;
+        int score = -SearchInfinity;
+        int completedDepth = 0;
+        std::vector<Rules::Move> pv;
+    };
+    std::array<WorkerVote, 16> workerVotes{};
+    std::array<std::atomic<int>, MaxSearchPly + 2> depthSearching{};
+
+    struct DepthCountGuard {
+        std::atomic<int> &counter;
+        explicit DepthCountGuard(std::atomic<int> &c) : counter(c) {
+            counter.fetch_add(1, std::memory_order_relaxed);
+        }
+        ~DepthCountGuard() {
+            counter.fetch_sub(1, std::memory_order_relaxed);
+        }
+    };
+
     auto runMainSearch = [&](bool withHelpers) -> std::pair<int, FastMove> {
         FastBoard mainBoard = rootSnapshot;
         FastMove mainMoves[MaxMoves];
@@ -2889,64 +2991,34 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                         withHelpers ? &smpControl : control,
                         activeNnue.get(), clearEpoch);
 
+        std::unique_ptr<std::array<qint64, 4096>> rootMoveNodes;
+        if (limits.softMilliseconds > 0 && effectiveMultiPv <= 1) {
+            rootMoveNodes = std::make_unique<std::array<qint64, 4096>>();
+            rootMoveNodes->fill(0);
+        }
+        qint64 *rootNodesPtr =
+            rootMoveNodes != nullptr ? rootMoveNodes->data() : nullptr;
+
         int best = 0;
         FastMove bestMove = NoFastMove;
         bool completedAny = false;
         int stableCount = 0;
         int prevBestScore = 0;
         FastMove prevBestMove = NoFastMove;
+        std::array<int, 8> prevMultiPvScores{};
+        std::array<bool, 8> hasPrevMultiPvScore{};
         constexpr int InitialAspirationDelta = 40;
 
         for (int iteration = 1; iteration <= depth; ++iteration) {
+            DepthCountGuard depthGuard(
+                depthSearching[static_cast<std::size_t>(iteration)]);
             if (effectiveMultiPv <= 1) {
-                int alpha = -SearchInfinity;
-                int beta = SearchInfinity;
-                int delta = InitialAspirationDelta;
-                if (iteration >= 4 && std::abs(best) < MateThreshold) {
-                    alpha = std::max(-SearchInfinity, best - delta);
-                    beta = std::min(SearchInfinity, best + delta);
-                }
-
-                RootIterationResult rootRes;
-                while (true) {
-                    if (bestMove != NoFastMove) {
-                        for (int i = 0; i < moveCount; ++i) {
-                            if (mainMoves[i] == bestMove) {
-                                std::swap(mainMoves[0], mainMoves[i]);
-                                break;
-                            }
-                        }
-                    }
-                    rootRes = searchRootIteration(mainBoard, mainMoves, moveCount,
-                                                  iteration, quiescenceDepth, alpha,
-                                                  beta, mainState);
-                    if (rootRes.aborted) {
-                        result.aborted = true;
-                        break;
-                    }
-                    if (rootRes.score <= alpha && alpha > -SearchInfinity) {
-                        beta = (alpha + beta) / 2;
-                        alpha = std::max(rootRes.score - delta, -SearchInfinity);
-                        delta += delta / 2 + 1;
-                        if (delta >= 500) {
-                            alpha = -SearchInfinity;
-                            beta = SearchInfinity;
-                        }
-                        continue;
-                    }
-                    if (rootRes.score >= beta && beta < SearchInfinity) {
-                        beta = std::min(rootRes.score + delta, SearchInfinity);
-                        delta += delta / 2 + 1;
-                        if (delta >= 500) {
-                            alpha = -SearchInfinity;
-                            beta = SearchInfinity;
-                        }
-                        continue;
-                    }
-                    break;
-                }
-
-                if (result.aborted) {
+                const RootIterationResult rootRes = searchRootWithAspiration(
+                    mainBoard, mainMoves, moveCount, iteration,
+                    quiescenceDepth, completedAny, best, InitialAspirationDelta,
+                    mainState, &bestMove, rootNodesPtr);
+                if (rootRes.aborted) {
+                    result.aborted = true;
                     break;
                 }
 
@@ -2958,6 +3030,7 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                 result.depth = iteration;
                 finalPv = extractPvFromState(mainState, bestMove, rootSnapshot,
                                              table, tableMask);
+                workerVotes[0] = {bestMove, best, iteration, finalPv};
 
                 if (table != nullptr) {
                     storeTable(mainState, rootSnapshot.hash, iteration,
@@ -2988,17 +3061,28 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                             std::chrono::steady_clock::now() - searchStart)
                             .count();
                     double factor = 1.0;
+                    if (iteration >= 5 && mainState.nodes > 0 &&
+                        rootMoveNodes != nullptr) {
+                        const double bestFrac =
+                            static_cast<double>(
+                                (*rootMoveNodes)[bestMove & 0x0FFFu]) /
+                            static_cast<double>(mainState.nodes);
+                        const double nodeTmFactor =
+                            0.55 + 1.50 * (1.0 - std::clamp(bestFrac, 0.0, 1.0));
+                        factor *= nodeTmFactor;
+                    }
                     if (iteration >= 5 && stableCount >= 4 &&
                         std::abs(scoreDrop) < 15) {
-                        factor = 0.65;
+                        factor *= 0.75;
                     } else if (iteration >= 4 && bestMove != prevBestMove) {
-                        factor = 1.35;
+                        factor *= 1.30;
                     }
                     if (scoreDrop >= 70) {
-                        factor = std::max(factor, 1.60);
+                        factor = std::max(factor, 1.65);
                     } else if (scoreDrop >= 30) {
                         factor = std::max(factor, 1.30);
                     }
+                    factor = std::clamp(factor, 0.45, 2.20);
                     const double softBound =
                         limits.maxMilliseconds > 0
                             ? std::min<double>(limits.maxMilliseconds,
@@ -3021,10 +3105,12 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                 bool iterAborted = false;
 
                 for (int pvIdx = 0; pvIdx < effectiveMultiPv; ++pvIdx) {
-                    const RootIterationResult pvRes = searchRootIteration(
+                    const std::size_t idx = static_cast<std::size_t>(pvIdx);
+                    const RootIterationResult pvRes = searchRootWithAspiration(
                         mainBoard, mainMoves + pvIdx, moveCount - pvIdx,
-                        iteration, quiescenceDepth, -SearchInfinity,
-                        SearchInfinity, mainState);
+                        iteration, quiescenceDepth, hasPrevMultiPvScore[idx],
+                        prevMultiPvScores[idx], InitialAspirationDelta,
+                        mainState);
                     if (pvRes.aborted) {
                         result.aborted = true;
                         iterAborted = true;
@@ -3038,7 +3124,7 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                             }
                         }
                     }
-                    candidates[static_cast<std::size_t>(pvIdx)] = {
+                    candidates[idx] = {
                         pvRes.move,
                         pvRes.score,
                         extractPvFromState(mainState, pvRes.move, rootSnapshot,
@@ -3055,8 +3141,10 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                         return a.score > b.score;
                     });
                 for (int pvIdx = 0; pvIdx < effectiveMultiPv; ++pvIdx) {
-                    mainMoves[pvIdx] =
-                        candidates[static_cast<std::size_t>(pvIdx)].move;
+                    const std::size_t idx = static_cast<std::size_t>(pvIdx);
+                    mainMoves[pvIdx] = candidates[idx].move;
+                    prevMultiPvScores[idx] = candidates[idx].score;
+                    hasPrevMultiPvScore[idx] = true;
                 }
 
                 const int scoreDrop =
@@ -3123,6 +3211,11 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
     int finalBest = 0;
     FastMove finalMove = NoFastMove;
 
+    static constexpr int SkipSize[16] = {
+        1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4};
+    static constexpr int SkipPhase[16] = {
+        0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3};
+
     bool ranInPool = false;
     if (workers > 1) {
         ranInPool = SearchPool::instance().tryRun(workers, [&](int workerId) {
@@ -3137,10 +3230,25 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
             FastMove helperMoves[MaxMoves];
             std::memcpy(helperMoves, rootMovesSnapshot,
                         sizeof(FastMove) * static_cast<std::size_t>(moveCount));
-            if (moveCount > 1) {
-                std::rotate(helperMoves,
-                            helperMoves + (workerId % moveCount),
-                            helperMoves + moveCount);
+            if (effectiveMultiPv <= 1 && moveCount > 2) {
+                if ((workerId & 1) == 0) {
+                    const int tailEnd = std::min(moveCount, 6);
+                    const int shift =
+                        1 + ((workerId / 2) % std::max(1, tailEnd - 1));
+                    std::rotate(helperMoves + 1, helperMoves + shift,
+                                helperMoves + tailEnd);
+                } else {
+                    const int alt =
+                        1 + ((workerId / 2) % std::min(moveCount - 1, 2));
+                    std::swap(helperMoves[0], helperMoves[alt]);
+                }
+            } else if (effectiveMultiPv > 1 && moveCount > effectiveMultiPv + 1) {
+                const int tailStart = effectiveMultiPv;
+                const int tailEnd = std::min(moveCount, tailStart + 4);
+                const int shift =
+                    tailStart + (workerId % std::max(1, tailEnd - tailStart));
+                std::rotate(helperMoves + tailStart, helperMoves + shift,
+                            helperMoves + tailEnd);
             }
 
             SearchState hState;
@@ -3149,42 +3257,103 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                             clearEpoch);
 
             int hBest = 0;
+            std::array<int, 8> hPrevMultiPvScores{};
+            std::array<bool, 8> hHasPrevMultiPvScore{};
             qint64 prevReportedNodes = 0;
             const int startIter = 1 + (workerId & 1);
+            const int initDelta = 30 + 10 * (workerId & 3);
+            const int skipIdx = (workerId - 1) & 15;
+            const int maxThreadsPerDepth = std::max(1, workers / 2);
+
             for (int iter = startIter; iter <= depth; ++iter) {
                 if (smpStop.load(std::memory_order_relaxed)) {
                     break;
                 }
-                int alpha = -SearchInfinity;
-                int beta = SearchInfinity;
-                if (iter >= 4 && std::abs(hBest) < MateThreshold) {
-                    alpha = hBest - 50;
-                    beta = hBest + 50;
+                if (iter > 1 && iter < depth) {
+                    const int activeAtIter =
+                        depthSearching[static_cast<std::size_t>(iter)].load(
+                            std::memory_order_relaxed);
+                    const bool scheduleSkip =
+                        ((iter + SkipPhase[skipIdx]) / SkipSize[skipIdx]) % 2 == 1;
+                    if (activeAtIter >= maxThreadsPerDepth && scheduleSkip) {
+                        continue;
+                    }
                 }
-                RootIterationResult res = searchRootIteration(
-                    helperBoard, helperMoves, moveCount, iter, quiescenceDepth,
-                    alpha, beta, hState);
-                if (res.aborted) {
-                    break;
-                }
-                if (res.score <= alpha || res.score >= beta) {
-                    res = searchRootIteration(
+                DepthCountGuard depthGuard(
+                    depthSearching[static_cast<std::size_t>(iter)]);
+
+                if (effectiveMultiPv <= 1) {
+                    const RootIterationResult res = searchRootWithAspiration(
                         helperBoard, helperMoves, moveCount, iter,
-                        quiescenceDepth, -SearchInfinity, SearchInfinity,
+                        quiescenceDepth, iter > startIter, hBest, initDelta,
                         hState);
                     if (res.aborted) {
                         break;
                     }
-                }
-                hBest = res.score;
-                if (res.move != NoFastMove) {
-                    for (int i = 0; i < moveCount; ++i) {
-                        if (helperMoves[i] == res.move) {
-                            std::swap(helperMoves[0], helperMoves[i]);
+                    hBest = res.score;
+                    if (res.move != NoFastMove) {
+                        for (int i = 0; i < moveCount; ++i) {
+                            if (helperMoves[i] == res.move) {
+                                std::swap(helperMoves[0], helperMoves[i]);
+                                break;
+                            }
+                        }
+                        workerVotes[static_cast<std::size_t>(workerId)] = {
+                            res.move,
+                            res.score,
+                            iter,
+                            extractPvFromState(hState, res.move, rootSnapshot,
+                                               table, tableMask)};
+                    }
+                } else {
+                    struct HelperPvCandidate {
+                        FastMove move = NoFastMove;
+                        int score = -SearchInfinity;
+                    };
+                    std::array<HelperPvCandidate, 8> hCandidates{};
+                    bool iterAborted = false;
+                    for (int pvIdx = 0; pvIdx < effectiveMultiPv; ++pvIdx) {
+                        if (smpStop.load(std::memory_order_relaxed)) {
+                            iterAborted = true;
                             break;
                         }
+                        const std::size_t idx = static_cast<std::size_t>(pvIdx);
+                        const RootIterationResult res = searchRootWithAspiration(
+                            helperBoard, helperMoves + pvIdx, moveCount - pvIdx,
+                            iter, quiescenceDepth, hHasPrevMultiPvScore[idx],
+                            hPrevMultiPvScores[idx], initDelta, hState);
+                        if (res.aborted) {
+                            iterAborted = true;
+                            break;
+                        }
+                        if (res.move != NoFastMove) {
+                            for (int i = pvIdx; i < moveCount; ++i) {
+                                if (helperMoves[i] == res.move) {
+                                    std::swap(helperMoves[pvIdx], helperMoves[i]);
+                                    break;
+                                }
+                            }
+                        }
+                        hCandidates[idx] = {res.move, res.score};
+                    }
+                    if (iterAborted) {
+                        break;
+                    }
+                    std::stable_sort(
+                        hCandidates.begin(),
+                        hCandidates.begin() + effectiveMultiPv,
+                        [](const HelperPvCandidate &a,
+                           const HelperPvCandidate &b) {
+                            return a.score > b.score;
+                        });
+                    for (int pvIdx = 0; pvIdx < effectiveMultiPv; ++pvIdx) {
+                        const std::size_t idx = static_cast<std::size_t>(pvIdx);
+                        helperMoves[pvIdx] = hCandidates[idx].move;
+                        hPrevMultiPvScores[idx] = hCandidates[idx].score;
+                        hHasPrevMultiPvScore[idx] = true;
                     }
                 }
+
                 const qint64 deltaNodes = hState.nodes - prevReportedNodes;
                 if (deltaNodes > 0) {
                     helperNodes.fetch_add(deltaNodes, std::memory_order_relaxed);
@@ -3199,6 +3368,113 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
     }
     if (ranInPool) {
         result.nodes += helperNodes.load(std::memory_order_relaxed);
+        if (effectiveMultiPv <= 1 && result.depth > 0 &&
+            workerVotes[0].move != NoFastMove) {
+            const WorkerVote *selected = &workerVotes[0];
+            bool foundMateWin = false;
+            const WorkerVote *bestMate = nullptr;
+            int minCpScore = SearchInfinity;
+            int nonMatedCount = 0;
+
+            for (int w = 0; w < workers; ++w) {
+                const auto &v = workerVotes[static_cast<std::size_t>(w)];
+                if (v.completedDepth <= 0 || v.move == NoFastMove) {
+                    continue;
+                }
+                if (v.score >= MateThreshold &&
+                    v.completedDepth >= workerVotes[0].completedDepth - 1) {
+                    if (bestMate == nullptr || v.score > bestMate->score ||
+                        (v.score == bestMate->score &&
+                         v.completedDepth > bestMate->completedDepth)) {
+                        bestMate = &v;
+                        foundMateWin = true;
+                    }
+                } else if (v.score > -MateThreshold) {
+                    minCpScore = std::min(minCpScore, v.score);
+                    ++nonMatedCount;
+                }
+            }
+
+            if (foundMateWin && bestMate != nullptr) {
+                selected = bestMate;
+            } else if (nonMatedCount > 0) {
+                if (workerVotes[0].score <= -MateThreshold) {
+                    // Main thread saw a forced mate loss; only trust a deeper
+                    // helper that refutes the mate.
+                    const WorkerVote *escape = nullptr;
+                    for (int w = 1; w < workers; ++w) {
+                        const auto &v = workerVotes[static_cast<std::size_t>(w)];
+                        if (v.completedDepth <= workerVotes[0].completedDepth ||
+                            v.move == NoFastMove || v.score <= -MateThreshold) {
+                            continue;
+                        }
+                        if (escape == nullptr ||
+                            v.completedDepth > escape->completedDepth ||
+                            (v.completedDepth == escape->completedDepth &&
+                             v.score > escape->score)) {
+                            escape = &v;
+                        }
+                    }
+                    if (escape != nullptr) {
+                        selected = escape;
+                    }
+                } else {
+                    struct MoveVoteAccum {
+                        FastMove move = NoFastMove;
+                        double weight = 0.0;
+                        const WorkerVote *best = nullptr;
+                    };
+                    std::array<MoveVoteAccum, 16> accum{};
+                    int accumCount = 0;
+                    for (int w = 0; w < workers; ++w) {
+                        const auto &v = workerVotes[static_cast<std::size_t>(w)];
+                        if (v.completedDepth <= 0 || v.move == NoFastMove ||
+                            v.score <= -MateThreshold) {
+                            continue;
+                        }
+                        const double weight =
+                            static_cast<double>(std::max(0, v.score - minCpScore) + 14) *
+                            static_cast<double>(v.completedDepth);
+                        int slot = -1;
+                        for (int k = 0; k < accumCount; ++k) {
+                            if (accum[static_cast<std::size_t>(k)].move == v.move) {
+                                slot = k;
+                                break;
+                            }
+                        }
+                        if (slot < 0) {
+                            slot = accumCount++;
+                            accum[static_cast<std::size_t>(slot)] = {v.move, weight, &v};
+                        } else {
+                            auto &entry = accum[static_cast<std::size_t>(slot)];
+                            entry.weight += weight;
+                            if (v.completedDepth > entry.best->completedDepth ||
+                                (v.completedDepth == entry.best->completedDepth &&
+                                 v.score > entry.best->score)) {
+                                entry.best = &v;
+                            }
+                        }
+                    }
+                    double bestWeight = -1.0;
+                    for (int k = 0; k < accumCount; ++k) {
+                        const auto &entry = accum[static_cast<std::size_t>(k)];
+                        if (entry.weight > bestWeight ||
+                            (entry.weight == bestWeight &&
+                             entry.move == workerVotes[0].move)) {
+                            bestWeight = entry.weight;
+                            selected = entry.best;
+                        }
+                    }
+                }
+            }
+
+            if (selected != nullptr && selected != &workerVotes[0]) {
+                finalMove = selected->move;
+                finalBest = selected->score;
+                finalPv = selected->pv;
+                result.depth = std::max(result.depth, selected->completedDepth);
+            }
+        }
     } else {
         const auto [b, m] = runMainSearch(false);
         finalBest = b;

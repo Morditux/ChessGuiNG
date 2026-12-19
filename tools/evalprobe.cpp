@@ -267,7 +267,7 @@ int benchCommand(const BenchOptions &opts) {
     const int depth = std::clamp(opts.depth, 1, 64);
     const int qdepth = std::clamp(opts.qdepth, 0, 64);
     const int threads = std::clamp(opts.threads, 1, 16);
-    const int hashMb = std::clamp(opts.hashMb, 4, 256);
+    const int hashMb = std::clamp(opts.hashMb, 4, 4096);
 
     HeuristicEval::setTranspositionTableMegabytes(hashMb);
     HeuristicEval::setSearchThreads(threads);

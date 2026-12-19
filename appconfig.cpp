@@ -99,7 +99,7 @@ bool AppConfig::load() {
 
     settings.beginGroup(QStringLiteral("BuiltinEngine"));
     builtinThreads_ = qBound(0, settings.value(QStringLiteral("threads"), builtinThreads_).toInt(), 16);
-    builtinHashMb_ = qBound(4, settings.value(QStringLiteral("hashMb"), builtinHashMb_).toInt(), 256);
+    builtinHashMb_ = qBound(4, settings.value(QStringLiteral("hashMb"), builtinHashMb_).toInt(), 4096);
     builtinUseNnue_ = settings.value(QStringLiteral("useNnue"), builtinUseNnue_).toBool();
     builtinNnuePath_ = settings.value(QStringLiteral("nnuePath"), builtinNnuePath_).toString().trimmed();
     settings.endGroup();
@@ -388,7 +388,7 @@ int AppConfig::builtinHashMb() const {
 }
 
 void AppConfig::setBuiltinHashMb(int megabytes) {
-    builtinHashMb_ = qBound(4, megabytes, 256);
+    builtinHashMb_ = qBound(4, megabytes, 4096);
 }
 
 bool AppConfig::builtinUseNnue() const {

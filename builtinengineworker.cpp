@@ -89,12 +89,15 @@ BuiltinEngineWorker::SearchConfig BuiltinEngineWorker::configForDifficulty(
         config.maxDepth = 24;
         config.quiescenceDepth = 8;
         const qint64 optimum = safeRemaining > 0
-                                   ? (safeRemaining / 30) + (safeIncrement * 3) / 4
+                                   ? (safeRemaining / 28) + (safeIncrement * 3) / 4
                                    : 1200;
+        const qint64 maxAllowed =
+            safeRemaining > 0 ? std::max<qint64>(250, safeRemaining / 4) : 60000;
+        const qint64 softCap = std::min<qint64>(maxAllowed, 600000);
         config.softMilliseconds =
-            static_cast<int>(std::clamp<qint64>(optimum, 150, 2500));
+            static_cast<int>(std::clamp<qint64>(optimum, 100, softCap));
         config.maxMilliseconds =
-            static_cast<int>(std::clamp<qint64>(optimum * 3, 250, 5000));
+            static_cast<int>(std::clamp<qint64>(optimum * 3, 200, softCap));
         config.useBook = true;
         config.randomnessCp = 0;
         break;

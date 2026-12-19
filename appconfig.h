@@ -43,7 +43,7 @@ public:
     void setUseBuiltinEngine(bool enabled);
 
     // Configuration of the built-in engine: threads (0 = automatic, 1..16),
-    // transposition table size in MB (4..256), NNUE toggle, and optional
+    // transposition table size in MB (4..4096), NNUE toggle, and optional
     // custom .nnue network path (empty uses the default bundled/detected one).
     [[nodiscard]] int builtinThreads() const;
     void setBuiltinThreads(int threads);

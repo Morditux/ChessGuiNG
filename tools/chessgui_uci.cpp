@@ -118,7 +118,7 @@ int runBench(int depth, int threads, int hashMb, bool useNnue) {
 
     depth = std::clamp(depth, 1, MaxDepth);
     threads = std::clamp(threads, 1, 16);
-    hashMb = std::clamp(hashMb, 4, 256);
+    hashMb = std::clamp(hashMb, 4, 4096);
 
     HeuristicEval::setTranspositionTableMegabytes(hashMb);
     HeuristicEval::setSearchThreads(threads);
@@ -194,6 +194,20 @@ public:
             handlePosition(tokens);
         } else if (cmd == "go") {
             handleGo(tokens);
+        } else if (cmd == "ponderhit") {
+            if (activePonder_) {
+                activePonder_ = false;
+                if (pendingPonderHardMs_ > 0) {
+                    const qint64 deadlineNs =
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            (std::chrono::steady_clock::now() +
+                             std::chrono::milliseconds(pendingPonderHardMs_))
+                                .time_since_epoch())
+                            .count();
+                    ponderStopAtNs_.store(deadlineNs, std::memory_order_relaxed);
+                }
+                pendingPonderHardMs_ = 0;
+            }
         } else if (cmd == "stop") {
             stopAndJoin();
         } else if (cmd == "bench") {
@@ -227,6 +241,8 @@ public:
 private:
     void stopAndJoin() {
         stopFlag_.store(true, std::memory_order_relaxed);
+        activePonder_ = false;
+        pendingPonderHardMs_ = 0;
         if (searchThread_.joinable()) {
             searchThread_.join();
         }
@@ -238,7 +254,7 @@ private:
                             : "id name ChessGui Engine (Classical)");
         emitLine("id author ChessGui");
         emitLine("option name Threads type spin default 1 min 1 max 16");
-        emitLine("option name Hash type spin default 32 min 4 max 256");
+        emitLine("option name Hash type spin default 32 min 4 max 4096");
         emitLine("option name MultiPV type spin default 1 min 1 max 8");
         emitLine(std::string("option name Use NNUE type check default ") +
                  (useNnue_ ? "true" : "false"));
@@ -270,7 +286,7 @@ private:
             threads_ = std::clamp(std::atoi(value.c_str()), 1, 16);
             HeuristicEval::setSearchThreads(threads_);
         } else if (lname == "hash") {
-            hashMb_ = std::clamp(std::atoi(value.c_str()), 4, 256);
+            hashMb_ = std::clamp(std::atoi(value.c_str()), 4, 4096);
             HeuristicEval::setTranspositionTableMegabytes(hashMb_);
         } else if (lname == "multipv") {
             multiPv_ = std::clamp(std::atoi(value.c_str()), 1, 8);
@@ -344,7 +360,7 @@ private:
         stopAndJoin();
 
         int maxDepth = MaxDepth;
-        int maxNodes = 0;
+        qint64 maxNodes = 0;
         int movetimeMs = 0;
         qint64 wtime = -1;
         qint64 btime = -1;
@@ -352,13 +368,14 @@ private:
         qint64 binc = 0;
         int movesToGo = 0;
         bool hasClock = false;
+        bool ponder = false;
 
         for (std::size_t i = 1; i < tokens.size(); ++i) {
             const std::string &tok = tokens[i];
             if (tok == "depth" && i + 1 < tokens.size()) {
                 maxDepth = std::clamp(std::atoi(tokens[++i].c_str()), 1, MaxDepth);
             } else if (tok == "nodes" && i + 1 < tokens.size()) {
-                maxNodes = std::max(1, std::atoi(tokens[++i].c_str()));
+                maxNodes = std::max<qint64>(1, std::atoll(tokens[++i].c_str()));
             } else if (tok == "movetime" && i + 1 < tokens.size()) {
                 movetimeMs = std::max(1, std::atoi(tokens[++i].c_str()));
             } else if (tok == "wtime" && i + 1 < tokens.size()) {
@@ -373,6 +390,8 @@ private:
                 binc = std::max<qint64>(0, std::atoll(tokens[++i].c_str()));
             } else if (tok == "movestogo" && i + 1 < tokens.size()) {
                 movesToGo = std::max(1, std::atoi(tokens[++i].c_str()));
+            } else if (tok == "ponder") {
+                ponder = true;
             } else if (tok == "infinite") {
                 maxDepth = MaxDepth;
             }
@@ -407,8 +426,13 @@ private:
         const bool useNnue = useNnue_;
 
         stopFlag_.store(false, std::memory_order_relaxed);
+        ponderStopAtNs_.store(0, std::memory_order_relaxed);
+        activePonder_ = ponder;
+        pendingPonderHardMs_ = ponder ? hardMs : 0;
+        const int searchSoftMs = ponder ? 0 : softMs;
+        const int searchHardMs = ponder ? 0 : hardMs;
         searchThread_ = std::thread([this, posSnapshot, maxDepth, maxNodes,
-                                     softMs, hardMs, threads, multiPv,
+                                     searchSoftMs, searchHardMs, threads, multiPv,
                                      useNnue]() {
             const Rules::Color sideToMove = posSnapshot.currentPlayer();
             if (posSnapshot.isCheckmate(sideToMove)) {
@@ -427,14 +451,26 @@ private:
 
             HeuristicEval::SearchLimits limits;
             limits.maxNodes = maxNodes;
-            limits.softMilliseconds = softMs;
-            limits.maxMilliseconds = hardMs;
+            limits.softMilliseconds = searchSoftMs;
+            limits.maxMilliseconds = searchHardMs;
             limits.maxThreads = threads;
             limits.singleThreaded = (threads == 1);
             limits.multiPv = multiPv;
             limits.useNnue = useNnue;
             limits.shouldStop = [this]() {
-                return stopFlag_.load(std::memory_order_relaxed);
+                if (stopFlag_.load(std::memory_order_relaxed)) {
+                    return true;
+                }
+                const qint64 deadlineNs =
+                    ponderStopAtNs_.load(std::memory_order_relaxed);
+                if (deadlineNs > 0) {
+                    const qint64 nowNs =
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+                    return nowNs >= deadlineNs;
+                }
+                return false;
             };
             limits.onIteration =
                 [](const HeuristicEval::IterationInfo &info) {
@@ -491,6 +527,9 @@ private:
     bool useNnue_ = false;
     std::string nnuePath_;
     std::atomic<bool> stopFlag_{false};
+    std::atomic<qint64> ponderStopAtNs_{0};
+    int pendingPonderHardMs_ = 0;
+    bool activePonder_ = false;
     std::thread searchThread_;
 };
 

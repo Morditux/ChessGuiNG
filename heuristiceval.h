@@ -270,7 +270,7 @@ public:
     static void clearSearchCache();
 
     // Configures the shared transposition table size in megabytes (clamped to
-    // [4, 256], default 32 MB).
+    // [4, 4096], default 32 MB).
     static void setTranspositionTableMegabytes(int megabytes);
     [[nodiscard]] static int transpositionTableMegabytes();
 
@@ -291,7 +291,7 @@ public:
     // `shouldStop` lets a caller cancel a search from another thread; it is
     // polled while the search runs.
     struct SearchLimits {
-        int maxNodes = 0;
+        qint64 maxNodes = 0;
         int maxMilliseconds = 0;
         int softMilliseconds = 0;
         // Upper bound on worker threads for this search (0 follows

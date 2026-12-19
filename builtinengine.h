@@ -30,7 +30,7 @@ public:
 
     static constexpr int DefaultHashMegabytes = 32;
     static constexpr int MinHashMegabytes = 4;
-    static constexpr int MaxHashMegabytes = 256;
+    static constexpr int MaxHashMegabytes = 4096;
     static constexpr int MinThreads = 0; // 0 = automatic
     static constexpr int MaxThreads = 16;
 
@@ -92,6 +92,9 @@ private:
     quint64 sessionId_ = 0;
     quint64 activeSearchId_ = 0;
     std::shared_ptr<std::atomic<bool>> activeCancelFlag_;
+    std::shared_ptr<std::atomic<qint64>> activePonderDeadlineNs_;
+    int pendingPonderMaxMs_ = 0;
+    bool activePonder_ = false;
 
     QString currentFen_;
     QStringList currentMoves_;
