@@ -110,6 +110,20 @@ inline uint16_t ttDataFold16(uint64_t data) {
                                  (data >> 48));
 }
 
+constexpr uint8_t TtGenerationMask = 0x1F;
+
+[[nodiscard]] constexpr uint8_t maskTtGeneration(uint8_t generation) {
+    return static_cast<uint8_t>(generation & TtGenerationMask);
+}
+
+// Distinguishes NNUE and classical entries inside the shared transposition
+// table without altering position, repetition or pawn hashes.
+constexpr quint64 ClassicalTtKeySalt = 0x9E3779B97F4A7C15ULL;
+
+[[nodiscard]] constexpr quint64 ttKeyForMode(quint64 posHash, bool useNnue) {
+    return useNnue ? posHash : (posHash ^ ClassicalTtKeySalt);
+}
+
 inline uint64_t packEntry(int score, int staticEval, int depth, int flag,
                           bool ttPv, uint8_t generation, FastMove move) {
     const uint64_t scoreBits =
@@ -126,7 +140,7 @@ inline uint64_t packEntry(int score, int staticEval, int depth, int flag,
         static_cast<uint64_t>(std::clamp(depth + 65, 0, 255));
     const uint64_t flagBits = static_cast<uint64_t>(flag & 0x3);
     const uint64_t pvBit = ttPv ? 1ULL : 0ULL;
-    const uint64_t genBits = static_cast<uint64_t>(generation & 0x1F);
+    const uint64_t genBits = static_cast<uint64_t>(maskTtGeneration(generation));
     return scoreBits | (evalBits << 16) | (moveBits << 32) |
            (depthBits << 48) | (flagBits << 56) | (pvBit << 58) |
            (genBits << 59);
@@ -218,11 +232,15 @@ public:
     }
 
     [[nodiscard]] uint8_t generation() const {
-        return generation_.load(std::memory_order_relaxed);
+        return maskTtGeneration(generation_.load(std::memory_order_relaxed));
     }
 
     void newSearch() {
         generation_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void setGeneration(uint8_t generation) {
+        generation_.store(generation, std::memory_order_relaxed);
     }
 
     class ScopedSearch {
@@ -279,7 +297,8 @@ public:
         }
         outBuckets = buckets_.get();
         outMask = bucketMask_;
-        outGeneration = generation_.load(std::memory_order_relaxed);
+        outGeneration =
+            maskTtGeneration(generation_.load(std::memory_order_relaxed));
     }
 
     void releaseSearch() {
@@ -482,6 +501,7 @@ struct SearchState {
     int8_t prevToSq[MaxSearchPly + 2]{};
     TtBucket *table = nullptr;
     quint64 tableMask = 0;
+    quint64 ttKeySalt = 0;
     uint8_t ttGen = 0;
     const SearchControl *control = nullptr;
     const Nnue::Network *nnue = nullptr;
@@ -684,6 +704,11 @@ bool probeTable(const SearchState &state, quint64 key, int ply, int depth,
     return false;
 }
 
+[[nodiscard]] inline quint64 ttKeyForState(const SearchState &state,
+                                           quint64 posHash) {
+    return posHash ^ state.ttKeySalt;
+}
+
 void storeTable(SearchState &state, quint64 key, int depth, int score,
                 int staticEval, int flag, bool ttPv, FastMove move) {
     if (state.table == nullptr) {
@@ -691,6 +716,7 @@ void storeTable(SearchState &state, quint64 key, int depth, int score,
     }
     TtBucket &bucket = state.table[key & state.tableMask];
     const uint16_t tag = ttKeyTag(key);
+    const uint8_t currentGen = maskTtGeneration(state.ttGen);
 
     int replaceIdx = 0;
     int minPriority = std::numeric_limits<int>::max();
@@ -723,7 +749,7 @@ void storeTable(SearchState &state, quint64 key, int depth, int score,
 
             const bool shouldOverwriteScore =
                 (depth > TtEvalOnlyDepth || storedDepth <= TtEvalOnlyDepth) &&
-                (storedGen != state.ttGen || depth >= storedDepth - 1 ||
+                (storedGen != currentGen || depth >= storedDepth - 1 ||
                  (flag == TtExact && depth >= storedDepth - 3));
             const int finalScore =
                 shouldOverwriteScore ? score : unpackScore(storedData);
@@ -734,7 +760,7 @@ void storeTable(SearchState &state, quint64 key, int depth, int score,
 
             const uint64_t newData =
                 packEntry(finalScore, evalToStore, finalDepth, finalFlag,
-                          pvToStore, state.ttGen, moveToStore);
+                          pvToStore, currentGen, moveToStore);
             if (newData != storedData) {
                 bucket.data[i].store(newData, std::memory_order_relaxed);
                 bucket.key16[i].store(
@@ -745,9 +771,9 @@ void storeTable(SearchState &state, quint64 key, int depth, int score,
         }
 
         const int storedDepth = unpackDepth(storedData);
-        const int age = (static_cast<int>(state.ttGen) -
+        const int age = (static_cast<int>(currentGen) -
                          static_cast<int>(unpackGeneration(storedData))) &
-                        31;
+                        TtGenerationMask;
         const int priority = storedDepth - 4 * age +
                              (unpackTtPv(storedData) ? 2 : 0) +
                              (slotFlag == TtExact ? 1 : 0);
@@ -772,7 +798,7 @@ void storeTable(SearchState &state, quint64 key, int depth, int score,
     }
 
     const uint64_t newData =
-        packEntry(score, staticEval, depth, flag, ttPv, state.ttGen, move);
+        packEntry(score, staticEval, depth, flag, ttPv, currentGen, move);
     bucket.data[replaceIdx].store(newData, std::memory_order_relaxed);
     bucket.key16[replaceIdx].store(
         static_cast<uint16_t>(tag ^ ttDataFold16(newData)),
@@ -835,9 +861,48 @@ void ensureAccumulatorReady(const FastBoard &pos, SearchState &state, int ply) {
     }
 }
 
-int leafScore(const FastBoard &pos, bool inCheck, SearchState &state, int ply) {
+inline int attenuateForFiftyMove(int score, int halfmoveClock) {
+    if (halfmoveClock <= 0) {
+        return score;
+    }
+    const int hm = std::min(halfmoveClock, 100);
+    return (score * (200 - hm)) / 200;
+}
+
+inline bool isNnueScoreScalable(const FastBoard &pos,
+                                const SearchState &state) {
+    if (state.nnue == nullptr || pos.halfmoveClock <= 0) {
+        return false;
+    }
+    const Bitboard majorsAndPawns =
+        pos.byType[Pawn] | pos.byType[Rook] | pos.byType[Queen];
+    const Bitboard knightsAndMajors =
+        pos.byType[Knight] | pos.byType[Rook] | pos.byType[Queen];
+    if (majorsAndPawns == 0 || knightsAndMajors == 0) {
+        int exactDummy = 0;
+        return !tryEvaluateExactEndgame(pos, exactDummy);
+    }
+    return true;
+}
+
+inline int decodeCachedStaticEval(const FastBoard &pos,
+                                  const SearchState &state, int ttStaticEval) {
+    return isNnueScoreScalable(pos, state)
+               ? attenuateForFiftyMove(ttStaticEval, pos.halfmoveClock)
+               : ttStaticEval;
+}
+
+struct LeafEval {
+    int raw = 0;
+    int cached = TtNoEval;
+};
+
+LeafEval evaluateLeaf(const FastBoard &pos, bool inCheck, SearchState &state,
+                      int ply) {
     const FastColor side = static_cast<FastColor>(pos.sideToMove);
     int white = 0;
+    bool scalable = false;
+    bool cacheable = true;
     if (state.nnue != nullptr && state.mem != nullptr && ply <= MaxSearchPly) {
         if (!tryEvaluateExactEndgame(pos, white)) {
             ensureAccumulatorReady(pos, state, ply);
@@ -846,18 +911,25 @@ int leafScore(const FastBoard &pos, bool inCheck, SearchState &state, int ply) {
                 state.mem->nnueStack.acc[accSlot].valid[1]) {
                 white = state.nnue->evaluateFromAccumulator(
                     pos, state.mem->nnueStack.acc[accSlot]);
-                if (pos.halfmoveClock > 0) {
-                    const int hm = std::min(pos.halfmoveClock, 100);
-                    white = (white * (200 - hm)) / 200;
-                }
+                scalable = true;
             } else {
                 white = evaluateBoard(pos, inCheck, nullptr);
+                // Do not store a classical fallback score in an NNUE TT slot.
+                cacheable = false;
             }
         }
     } else {
         white = evaluateBoard(pos, inCheck, nullptr);
     }
-    return std::clamp(signFor(side) * white, -MaxEvalScore, MaxEvalScore);
+    const int unscaled =
+        std::clamp(signFor(side) * white, -MaxEvalScore, MaxEvalScore);
+    const int raw = scalable ? attenuateForFiftyMove(unscaled, pos.halfmoveClock)
+                             : unscaled;
+    return {raw, cacheable ? unscaled : TtNoEval};
+}
+
+int leafScore(const FastBoard &pos, bool inCheck, SearchState &state, int ply) {
+    return evaluateLeaf(pos, inCheck, state, ply).raw;
 }
 
 inline void pushLazyNnueMove(FastMove move, const FastUndo &undo,
@@ -1658,7 +1730,7 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
     }
 
     const bool useTable = state.table != nullptr;
-    const quint64 key = useTable ? pos.hash : 0;
+    const quint64 key = useTable ? ttKeyForState(state, pos.hash) : 0;
     const int qTtDepth = inCheck ? 0 : -1;
     FastMove ttMove = NoFastMove;
     bool hasTtMove = false;
@@ -1679,12 +1751,16 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
     const int alphaOriginal = alpha;
     int best = -SearchInfinity;
     int rawStaticEval = TtNoEval;
+    int cachedStaticEval = TtNoEval;
     int correctedStaticEval = TtNoEval;
     if (!inCheck) {
         if (ttStaticEval != TtNoEval) {
-            rawStaticEval = ttStaticEval;
+            cachedStaticEval = ttStaticEval;
+            rawStaticEval = decodeCachedStaticEval(pos, state, ttStaticEval);
         } else {
-            rawStaticEval = leafScore(pos, false, state, ply);
+            const LeafEval leaf = evaluateLeaf(pos, false, state, ply);
+            rawStaticEval = leaf.raw;
+            cachedStaticEval = leaf.cached;
         }
         correctedStaticEval = applyCorrection(state, pos, ply, rawStaticEval);
         int standPat = correctedStaticEval;
@@ -1748,7 +1824,7 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
         FastUndo undo;
         pos.makeMoveUnchecked(move, undo, /*updatePawnHash=*/true);
         if (useTable) {
-            CHESSGUI_PREFETCH(&state.table[pos.hash & state.tableMask]);
+            CHESSGUI_PREFETCH(&state.table[ttKeyForState(state, pos.hash) & state.tableMask]);
         }
         pushLazyNnueMove(move, undo, side, ply, state);
         state.prevMovedByte[ply] = movedByte;
@@ -1801,7 +1877,7 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
             FastUndo undo;
             pos.makeMoveUnchecked(move, undo, /*updatePawnHash=*/true);
             if (useTable) {
-                CHESSGUI_PREFETCH(&state.table[pos.hash & state.tableMask]);
+                CHESSGUI_PREFETCH(&state.table[ttKeyForState(state, pos.hash) & state.tableMask]);
             }
             pushLazyNnueMove(move, undo, side, ply, state);
             state.prevMovedByte[ply] = movedByte;
@@ -1865,8 +1941,8 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
         const int flag = best <= alphaOriginal
                              ? TtUpper
                              : (best >= beta ? TtLower : TtExact);
-        storeTable(state, key, qTtDepth, valueToTable(best, ply), rawStaticEval,
-                   flag, ttPv, bestMove);
+        storeTable(state, key, qTtDepth, valueToTable(best, ply),
+                   cachedStaticEval, flag, ttPv, bestMove);
     }
     return best;
 }
@@ -1920,7 +1996,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
     }
 
     const bool useTable = state.table != nullptr;
-    const quint64 key = useTable ? pos.hash : 0;
+    const quint64 key = useTable ? ttKeyForState(state, pos.hash) : 0;
     FastMove ttMove = NoFastMove;
     bool hasTtMove = false;
     int ttValue = 0;
@@ -1946,6 +2022,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
 
     // Static evaluation (corrected by pawn correction history) & `improving` flag.
     int rawStaticEval = TtNoEval;
+    int cachedStaticEval = TtNoEval;
     int correctedStaticEval = TtNoEval;
     int eval = 0;
     bool improving = false;
@@ -1953,11 +2030,15 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         state.staticEvals[ply] = TtNoEval;
     } else {
         if (ttStaticEval != TtNoEval) {
-            rawStaticEval = ttStaticEval;
+            cachedStaticEval = ttStaticEval;
+            rawStaticEval = decodeCachedStaticEval(pos, state, ttStaticEval);
         } else {
-            rawStaticEval = leafScore(pos, false, state, ply);
-            if (!excludedNode && useTable && hitFlag == TtEmpty && !state.stopped) {
-                storeTable(state, key, TtEvalOnlyDepth, 0, rawStaticEval,
+            const LeafEval leaf = evaluateLeaf(pos, false, state, ply);
+            rawStaticEval = leaf.raw;
+            cachedStaticEval = leaf.cached;
+            if (!excludedNode && useTable && hitFlag == TtEmpty &&
+                !state.stopped && cachedStaticEval != TtNoEval) {
+                storeTable(state, key, TtEvalOnlyDepth, 0, cachedStaticEval,
                            TtUpper, ttPv, NoFastMove);
             }
         }
@@ -2079,7 +2160,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
                 FastUndo undo;
                 pos.makeMoveUnchecked(move, undo, /*updatePawnHash=*/true);
                 if (useTable) {
-                    CHESSGUI_PREFETCH(&state.table[pos.hash & state.tableMask]);
+                    CHESSGUI_PREFETCH(&state.table[ttKeyForState(state, pos.hash) & state.tableMask]);
                 }
                 pushLazyNnueMove(move, undo, side, ply, state);
                 state.prevMovedByte[ply] = movedByte;
@@ -2101,7 +2182,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
                 if (pcScore >= probCutBeta) {
                     if (useTable) {
                         storeTable(state, key, depth - 3,
-                                   valueToTable(pcScore, ply), rawStaticEval,
+                                   valueToTable(pcScore, ply), cachedStaticEval,
                                    TtLower, ttPv, move);
                     }
                     return pcScore;
@@ -2290,7 +2371,7 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
         FastUndo undo;
         pos.makeMoveUnchecked(move, undo, /*updatePawnHash=*/true);
         if (useTable) {
-            CHESSGUI_PREFETCH(&state.table[pos.hash & state.tableMask]);
+            CHESSGUI_PREFETCH(&state.table[ttKeyForState(state, pos.hash) & state.tableMask]);
         }
         pushLazyNnueMove(move, undo, side, ply, state);
         state.prevMovedByte[ply] = movedByte;
@@ -2493,8 +2574,8 @@ int negamax(FastBoard &pos, int depth, int quiescenceDepth, int alpha, int beta,
             updateCorrection(state, pos, ply, depth, best, rawStaticEval);
         }
         if (useTable) {
-            storeTable(state, key, depth, valueToTable(best, ply), rawStaticEval,
-                       flag, ttPv, ttMoveToStore);
+            storeTable(state, key, depth, valueToTable(best, ply),
+                       cachedStaticEval, flag, ttPv, ttMoveToStore);
         }
     }
     return best;
@@ -2534,7 +2615,7 @@ int computeHashfull(const TtBucket *table, quint64 tableMask, uint8_t currentGen
     }
     const std::size_t bucketCount = static_cast<std::size_t>(tableMask) + 1;
     const std::size_t sampleBuckets = std::min<std::size_t>(bucketCount, 1000);
-    const uint8_t gen5 = currentGen & 0x1Fu;
+    const uint8_t gen5 = maskTtGeneration(currentGen);
     int used = 0;
     for (std::size_t b = 0; b < sampleBuckets; ++b) {
         const TtBucket &bucket = table[b];
@@ -2687,7 +2768,8 @@ void initSearchState(SearchState &state, const FastBoard &rootBoard,
     state.mem->prepareForSearch(targetDepth, clearEpoch);
     state.table = table;
     state.tableMask = tableMask;
-    state.ttGen = ttGen;
+    state.ttKeySalt = (nnue != nullptr) ? 0 : ClassicalTtKeySalt;
+    state.ttGen = maskTtGeneration(ttGen);
     state.control = control;
     state.nnue = nnue;
     state.rootDepth = targetDepth;
@@ -2734,7 +2816,7 @@ RootIterationResult searchRootIteration(FastBoard &pos,
         FastUndo undo;
         pos.makeMoveUnchecked(move, undo, /*updatePawnHash=*/true);
         if (state.table != nullptr) {
-            CHESSGUI_PREFETCH(&state.table[pos.hash & state.tableMask]);
+            CHESSGUI_PREFETCH(&state.table[ttKeyForState(state, pos.hash) & state.tableMask]);
         }
         pushLazyNnueMove(move, undo, rootSide, 0, state);
         state.prevMovedByte[0] = movedByte;
@@ -2855,7 +2937,8 @@ constexpr int MaxPvPlies = 16;
 std::vector<Rules::Move> extractPrincipalVariation(const FastBoard &rootBoard,
                                                    FastMove firstMove,
                                                    TtBucket *table,
-                                                   quint64 tableMask) {
+                                                   quint64 tableMask,
+                                                   quint64 ttKeySalt = 0) {
     std::vector<Rules::Move> line;
     if (firstMove == NoFastMove) {
         return line;
@@ -2874,6 +2957,7 @@ std::vector<Rules::Move> extractPrincipalVariation(const FastBoard &rootBoard,
     SearchState state;
     state.table = table;
     state.tableMask = tableMask;
+    state.ttKeySalt = ttKeySalt;
     for (int ply = 1; ply < MaxPvPlies; ++ply) {
         FastMove move = NoFastMove;
         bool hasMove = false;
@@ -2882,9 +2966,9 @@ std::vector<Rules::Move> extractPrincipalVariation(const FastBoard &rootBoard,
         bool ttPv = false;
         int hitFlag = TtEmpty;
         int hitValue = 0;
-        probeTable(state, position.hash, ply, 0, -SearchInfinity,
-                   SearchInfinity, position.halfmoveClock, move, hasMove,
-                   value, staticEval, ttPv, hitFlag, hitValue);
+        probeTable(state, ttKeyForState(state, position.hash), ply, 0,
+                   -SearchInfinity, SearchInfinity, position.halfmoveClock,
+                   move, hasMove, value, staticEval, ttPv, hitFlag, hitValue);
         if (!hasMove) {
             break;
         }
@@ -2918,7 +3002,8 @@ std::vector<Rules::Move> extractPvFromState(const SearchState &state,
             return line;
         }
     }
-    return extractPrincipalVariation(rootBoard, firstMove, table, tableMask);
+    return extractPrincipalVariation(rootBoard, firstMove, table, tableMask,
+                                     state.ttKeySalt);
 }
 
 std::vector<quint64> collectPreRootRepetitionKeys(const Rules &rules) {
@@ -3006,6 +3091,65 @@ void storeTransposition(quint64 key, int depth, int score, int flag,
     state.ttGen = table.generation();
     storeTable(state, key, depth, score, TtNoEval, flag, false,
                toFastMove(move));
+}
+
+void storeTranspositionAtGeneration(quint64 key, int depth, int score, int flag,
+                                    const Rules::Move &move, uint8_t generation,
+                                    int staticEval) {
+    TranspositionTable &table = TranspositionTable::instance();
+    table.ensureForDepth(4);
+    SearchState state;
+    state.table = table.buckets();
+    state.tableMask = table.bucketMask();
+    state.ttGen = generation;
+    storeTable(state, key, depth, score, staticEval, flag, false,
+               toFastMove(move));
+}
+
+bool probeTranspositionEntry(quint64 key, TranspositionEntry &outEntry) {
+    TranspositionTable &table = TranspositionTable::instance();
+    if (table.buckets() == nullptr) {
+        return false;
+    }
+    const TtBucket &bucket = table.buckets()[key & table.bucketMask()];
+    const uint16_t tag = ttKeyTag(key);
+    for (int i = 0; i < TtBucketWays; ++i) {
+        const uint64_t data = bucket.data[i].load(std::memory_order_relaxed);
+        const int flag = unpackFlag(data);
+        if (flag == TtEmpty) {
+            return false;
+        }
+        const uint16_t storedKey =
+            bucket.key16[i].load(std::memory_order_relaxed);
+        if (static_cast<uint16_t>(storedKey ^ ttDataFold16(data)) != tag) {
+            continue;
+        }
+        outEntry.depth = unpackDepth(data);
+        outEntry.score = unpackScore(data);
+        outEntry.staticEval = unpackStaticEval(data);
+        outEntry.flag = flag;
+        outEntry.generation = unpackGeneration(data);
+        const FastMove move = unpackMove(data);
+        outEntry.move = move != NoFastMove ? toRulesMove(move) : Rules::Move{};
+        return true;
+    }
+    return false;
+}
+
+uint8_t transpositionGeneration() {
+    return TranspositionTable::instance().generation();
+}
+
+void setTranspositionGeneration(uint8_t generation) {
+    TranspositionTable::instance().setGeneration(generation);
+}
+
+void advanceTranspositionGeneration() {
+    TranspositionTable::instance().newSearch();
+}
+
+quint64 ttKeyForPosition(const Rules &rules, bool useNnue) {
+    return ttKeyForMode(FastBoard::fromRules(rules).hash, useNnue);
 }
 
 void storeTornTransposition(quint64 key, int depth, int score, int flag,
@@ -3114,8 +3258,19 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
 
     if (rules.isInsufficientMaterial() || rules.isFiftyMoveRule() ||
         rules.isThreefoldRepetition()) {
+        const CheckState rootCs = rootBoard.computeCheckState();
+        if (rootCs.checkers != 0 && !rootBoard.hasAnyLegalMove()) {
+            result.centipawns = side == White ? -MateScore : MateScore;
+            result.mateIn = 0;
+        }
         return result;
     }
+
+    const std::shared_ptr<const Nnue::Network> activeNnue =
+        limits.useNnue ? Nnue::activeNetwork()
+                       : std::shared_ptr<const Nnue::Network>{};
+    const quint64 rootTtKeySalt =
+        (activeNnue != nullptr) ? 0 : ClassicalTtKeySalt;
 
     const uint64_t clearEpoch =
         g_cacheClearEpoch.load(std::memory_order_relaxed);
@@ -3134,15 +3289,17 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
         SearchState probeState;
         probeState.table = table;
         probeState.tableMask = tableMask;
+        probeState.ttKeySalt = rootTtKeySalt;
         bool hasMove = false;
         int dummyVal = 0;
         int dummyEval = TtNoEval;
         bool dummyPv = false;
         int dummyFlag = TtEmpty;
         int dummyHitVal = 0;
-        probeTable(probeState, rootBoard.hash, 0, 0, -SearchInfinity,
-                   SearchInfinity, rootBoard.halfmoveClock, rootTtMove, hasMove,
-                   dummyVal, dummyEval, dummyPv, dummyFlag, dummyHitVal);
+        probeTable(probeState, ttKeyForState(probeState, rootBoard.hash), 0, 0,
+                   -SearchInfinity, SearchInfinity, rootBoard.halfmoveClock,
+                   rootTtMove, hasMove, dummyVal, dummyEval, dummyPv,
+                   dummyFlag, dummyHitVal);
         if (!hasMove) {
             rootTtMove = NoFastMove;
         }
@@ -3222,9 +3379,6 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
     }
 
     const std::vector<quint64> preRootKeys = collectPreRootRepetitionKeys(rules);
-    const std::shared_ptr<const Nnue::Network> activeNnue =
-        limits.useNnue ? Nnue::activeNetwork()
-                       : std::shared_ptr<const Nnue::Network>{};
 
     std::atomic<bool> limitReached{false};
     SearchControl controlStorage;
@@ -3403,9 +3557,10 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                 workerVotes[0] = {bestMove, best, iteration, finalPv};
 
                 if (table != nullptr) {
-                    storeTable(mainState, rootSnapshot.hash, iteration,
-                               valueToTable(best, 0), TtNoEval, TtExact, true,
-                               bestMove);
+                    storeTable(mainState,
+                               ttKeyForState(mainState, rootSnapshot.hash),
+                               iteration, valueToTable(best, 0), TtNoEval,
+                               TtExact, true, bestMove);
                 }
 
                 if (limits.onIteration) {
@@ -3548,9 +3703,10 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
                 result.depth = iteration;
 
                 if (table != nullptr && bestMove != NoFastMove) {
-                    storeTable(mainState, rootSnapshot.hash, iteration,
-                               valueToTable(best, 0), TtNoEval, TtExact, true,
-                               bestMove);
+                    storeTable(mainState,
+                               ttKeyForState(mainState, rootSnapshot.hash),
+                               iteration, valueToTable(best, 0), TtNoEval,
+                               TtExact, true, bestMove);
                 }
 
                 if (limits.onIteration) {
@@ -3915,7 +4071,7 @@ HeuristicEval::SearchResult HeuristicEval::search(const Rules &rules, int depth,
             !finalPv.empty()
                 ? std::move(finalPv)
                 : extractPrincipalVariation(rootBoard, finalMove, table,
-                                            tableMask);
+                                            tableMask, rootTtKeySalt);
     }
     return result;
 }

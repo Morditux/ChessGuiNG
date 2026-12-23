@@ -305,6 +305,8 @@ private slots:
     void testQuietCheckAtQuiescenceHorizon();
     void testNonPawnHashAndCuckooCycle();
     void testCheckInfoMatchesGivesCheck();
+    void testRootCheckmateBeatsFiftyMoveDraw();
+    void testTranspositionGenerationWraparound();
 };
 
 void HeuristicEvalTest::testInitialPositionIsBalanced() {
@@ -3195,6 +3197,120 @@ void HeuristicEvalTest::testCheckInfoMatchesGivesCheck() {
                                     .arg(actual)));
         }
     }
+}
+
+void HeuristicEvalTest::testRootCheckmateBeatsFiftyMoveDraw() {
+    HeuristicSearch::clearCaches();
+
+    // 1a: Black is checkmated on g7/g6 at both 99 and 100 half-moves.
+    const char *blackMated99 = "7k/6Q1/6K1/8/8/8/8/8 b - - 99 60";
+    const char *blackMated100 = "7k/6Q1/6K1/8/8/8/8/8 b - - 100 60";
+    for (const char *fen : {blackMated99, blackMated100}) {
+        Rules pos;
+        QVERIFY(pos.loadFen(QString::fromLatin1(fen)));
+        QVERIFY(pos.isCheckmate(Rules::Color::Black));
+        const auto res = HeuristicEval::search(pos, 2, 2);
+        QCOMPARE(res.centipawns, HeuristicEval::MateScore);
+        QVERIFY(res.mateIn.has_value());
+        QCOMPARE(*res.mateIn, 0);
+    }
+
+    // Mirrored colours: White is checkmated at both 99 and 100 half-moves.
+    const char *whiteMated99 = "8/8/8/8/8/6k1/6q1/7K w - - 99 60";
+    const char *whiteMated100 = "8/8/8/8/8/6k1/6q1/7K w - - 100 60";
+    for (const char *fen : {whiteMated99, whiteMated100}) {
+        Rules pos;
+        QVERIFY(pos.loadFen(QString::fromLatin1(fen)));
+        QVERIFY(pos.isCheckmate(Rules::Color::White));
+        const auto res = HeuristicEval::search(pos, 2, 2);
+        QCOMPARE(res.centipawns, -HeuristicEval::MateScore);
+        QVERIFY(res.mateIn.has_value());
+        QCOMPARE(*res.mateIn, 0);
+    }
+
+    // Stalemate at 100 half-moves stays drawn (no mate distance).
+    Rules stalemate100;
+    QVERIFY(stalemate100.loadFen(QStringLiteral("7k/5Q2/6K1/8/8/8/8/8 b - - 100 60")));
+    QVERIFY(stalemate100.isStalemate(Rules::Color::Black));
+    const auto staleRes = HeuristicEval::search(stalemate100, 2, 2);
+    QCOMPARE(staleRes.centipawns, 0);
+    QVERIFY(!staleRes.mateIn.has_value());
+
+    // Playable non-mate position at 100 half-moves stays drawn.
+    Rules playable100;
+    QVERIFY(playable100.loadFen(QStringLiteral("4k3/8/8/8/8/8/8/R3K3 w - - 100 60")));
+    QVERIFY(playable100.isFiftyMoveRule());
+    QVERIFY(!playable100.isCheckmate(Rules::Color::White));
+    const auto drawRes = HeuristicEval::search(playable100, 2, 2);
+    QCOMPARE(drawRes.centipawns, 0);
+    QVERIFY(!drawRes.mateIn.has_value());
+}
+
+void HeuristicEvalTest::testTranspositionGenerationWraparound() {
+    HeuristicEval::resetParams();
+    HeuristicSearch::clearCaches();
+
+    constexpr int TtExact = 1;
+    constexpr int TtLower = 2;
+    const auto moveA = UciParser::parseMove(QStringLiteral("e2e4"));
+    const auto moveB = UciParser::parseMove(QStringLiteral("d2d4"));
+    QVERIFY(moveA.has_value() && moveB.has_value());
+
+    const uint8_t testGens[] = {31, 32, 33, 63, 64, 255, 0};
+    for (int i = 0; i < static_cast<int>(std::size(testGens)); ++i) {
+        const uint8_t gen = testGens[i];
+        const quint64 key = 0x51A0000000000000ULL + static_cast<quint64>(i) * 0x101ULL;
+
+        // Same key & same generation: a shallow store must NOT overwrite depth 12.
+        HeuristicSearch::storeTranspositionAtGeneration(key, 12, 345, TtExact,
+                                                        *moveA, gen);
+        HeuristicSearch::storeTranspositionAtGeneration(key, 2, -120, TtLower,
+                                                        *moveB, gen);
+        HeuristicSearch::TranspositionEntry entry;
+        QVERIFY(HeuristicSearch::probeTranspositionEntry(key, entry));
+        QCOMPARE(entry.generation, static_cast<uint8_t>(gen & 0x1Fu));
+        QCOMPARE(entry.depth, 12);
+        QCOMPARE(entry.score, 345);
+        QCOMPARE(entry.flag, TtExact);
+        // Move may be updated independently; only depth/score/flag must stay.
+
+        // Next generation: replacement IS allowed even at lower depth.
+        const uint8_t nextGen = static_cast<uint8_t>(gen + 1);
+        HeuristicSearch::storeTranspositionAtGeneration(key, 2, -120, TtLower,
+                                                        *moveB, nextGen);
+        QVERIFY(HeuristicSearch::probeTranspositionEntry(key, entry));
+        QCOMPARE(entry.generation, static_cast<uint8_t>(nextGen & 0x1Fu));
+        QCOMPARE(entry.depth, 2);
+        QCOMPARE(entry.score, -120);
+        QCOMPARE(entry.flag, TtLower);
+    }
+
+    // 100 consecutive searches without clearing TT, checking preserveGeneration.
+    HeuristicSearch::clearCaches();
+    Rules pos;
+    QVERIFY(pos.loadFen(QStringLiteral(
+        "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3")));
+    HeuristicEval::SearchLimits normalLimits;
+    normalLimits.singleThreaded = true;
+    normalLimits.maxThreads = 1;
+    HeuristicEval::SearchLimits preservedLimits = normalLimits;
+    preservedLimits.preserveGeneration = true;
+
+    for (int iter = 0; iter < 100; ++iter) {
+        const auto res = HeuristicEval::search(pos, 2, 0, normalLimits);
+        QVERIFY(res.bestMove.has_value());
+        const uint8_t genAfter = HeuristicSearch::transpositionGeneration();
+        QVERIFY2(genAfter < 32,
+                 qPrintable(QStringLiteral("Expected masked gen < 32, got %1")
+                                .arg(genAfter)));
+        QCOMPARE(genAfter, static_cast<uint8_t>((iter + 1) & 0x1Fu));
+
+        const auto preserved = HeuristicEval::search(pos, 2, 0, preservedLimits);
+        QVERIFY(preserved.bestMove.has_value());
+        QCOMPARE(HeuristicSearch::transpositionGeneration(), genAfter);
+    }
+
+    HeuristicSearch::clearCaches();
 }
 
 QTEST_MAIN(HeuristicEvalTest)

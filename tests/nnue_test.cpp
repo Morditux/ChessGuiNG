@@ -11,6 +11,7 @@
 
 #include "fastboard.h"
 #include "heuristiceval.h"
+#include "heuristicsearch.h"
 #include "nnue.h"
 #include "rules.h"
 #include "uciparser.h"
@@ -29,6 +30,8 @@ private slots:
     void testSimdBackendsBitExact();
     void testMergedLazyUpdatesAndFinnyDualStore();
     void testEndgameGuardsAndRule50DampingInNnueSearch();
+    void testTtIsolatesNnueAndClassicalModes();
+    void testTtStaticEvalHalfmoveScalingConsistency();
 };
 
 namespace {
@@ -775,6 +778,249 @@ void NnueTest::testEndgameGuardsAndRule50DampingInNnueSearch() {
             QVERIFY(std::abs(s50) < std::abs(s0));
         }
     }
+
+    Nnue::unloadActiveNetwork();
+}
+
+void NnueTest::testTtIsolatesNnueAndClassicalModes() {
+    QTemporaryFile synthFile;
+    QString error;
+    const QString realPath = Nnue::findDefaultNetworkPath();
+    if (!realPath.isEmpty()) {
+        QVERIFY2(Nnue::loadActiveNetwork(realPath, &error), qPrintable(error));
+    } else {
+        QVERIFY(buildSyntheticNnueFile(synthFile, /*extremeFc0Bias=*/false));
+        QVERIFY2(Nnue::loadActiveNetwork(synthFile.fileName(), &error),
+                 qPrintable(error));
+    }
+    QVERIFY(Nnue::activeNetwork() != nullptr);
+
+    constexpr int TtExact = 1;
+    HeuristicEval::SearchLimits nnueLimits;
+    nnueLimits.singleThreaded = true;
+    nnueLimits.maxThreads = 1;
+    nnueLimits.useNnue = true;
+    nnueLimits.preserveGeneration = true;
+
+    HeuristicEval::SearchLimits classicalLimits = nnueLimits;
+    classicalLimits.useNnue = false;
+
+    // Verify cross-mode isolation on a non-PV child (where negamax takes TT
+    // exact/lower cutoffs directly) and verify same-mode reuse succeeds.
+    Rules rootPos;
+    QVERIFY(rootPos.loadFen(QStringLiteral(
+        "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3")));
+
+    // Capture clean reference results first so we can choose a non-PV move.
+    HeuristicEval::clearSearchCache();
+    const auto nnueClean = HeuristicEval::search(rootPos, 4, 0, nnueLimits);
+    HeuristicEval::clearSearchCache();
+    const auto classicalClean =
+        HeuristicEval::search(rootPos, 4, 0, classicalLimits);
+
+    // Choose a legal move that is not the chosen PV move in either mode.
+    std::optional<Rules::Move> nonPvMove;
+    for (const char *uci : {"h2h3", "a2a3", "g2g3", "b2b3", "c2c3"}) {
+        const auto cand = UciParser::parseMove(QString::fromLatin1(uci));
+        if (cand.has_value() && cand != nnueClean.bestMove &&
+            cand != classicalClean.bestMove) {
+            nonPvMove = cand;
+            break;
+        }
+    }
+    QVERIFY(nonPvMove.has_value());
+    Rules nonPvChild = rootPos;
+    QVERIFY(nonPvChild.tryMove(*nonPvMove));
+
+    const quint64 classicalKey = HeuristicSearch::ttKeyForPosition(rootPos, false);
+    const quint64 nnueKey = HeuristicSearch::ttKeyForPosition(rootPos, true);
+    QVERIFY2(classicalKey != nnueKey, "Classical and NNUE TT keys must differ");
+
+    const quint64 childClassicalKey =
+        HeuristicSearch::ttKeyForPosition(nonPvChild, false);
+    const quint64 childNnueKey =
+        HeuristicSearch::ttKeyForPosition(nonPvChild, true);
+    QVERIFY2(childClassicalKey != childNnueKey,
+             "Child classical and NNUE TT keys must differ");
+
+    // 1. Classical TT bound on child must NOT change NNUE search at all,
+    //    whereas it DOES prune h1h2 immediately in classical search.
+    HeuristicEval::clearSearchCache();
+    HeuristicSearch::storeTranspositionAtGeneration(
+        childClassicalKey, 10, 5000, TtExact, Rules::Move{},
+        HeuristicSearch::transpositionGeneration(), 5000);
+    const auto nnueWithForeign =
+        HeuristicEval::search(rootPos, 4, 0, nnueLimits);
+    QCOMPARE(nnueWithForeign.nodes, nnueClean.nodes);
+    QCOMPARE(nnueWithForeign.centipawns, nnueClean.centipawns);
+    QCOMPARE(nnueWithForeign.bestMove, nnueClean.bestMove);
+
+    HeuristicEval::clearSearchCache();
+    HeuristicSearch::storeTranspositionAtGeneration(
+        childClassicalKey, 10, 5000, TtExact, Rules::Move{},
+        HeuristicSearch::transpositionGeneration(), 5000);
+    const auto classicalWithOwn =
+        HeuristicEval::search(rootPos, 4, 0, classicalLimits);
+    QVERIFY2(classicalWithOwn.nodes < classicalClean.nodes,
+             qPrintable(QStringLiteral("Expected classical TT cutoff: %1 < %2")
+                            .arg(classicalWithOwn.nodes)
+                            .arg(classicalClean.nodes)));
+
+    // 2. NNUE TT bound on child must NOT change classical search at all,
+    //    whereas it DOES prune h1h2 immediately in NNUE search.
+    HeuristicEval::clearSearchCache();
+    HeuristicSearch::storeTranspositionAtGeneration(
+        childNnueKey, 10, 5000, TtExact, Rules::Move{},
+        HeuristicSearch::transpositionGeneration(), 5000);
+    const auto classicalWithForeign =
+        HeuristicEval::search(rootPos, 4, 0, classicalLimits);
+    QCOMPARE(classicalWithForeign.nodes, classicalClean.nodes);
+    QCOMPARE(classicalWithForeign.centipawns, classicalClean.centipawns);
+    QCOMPARE(classicalWithForeign.bestMove, classicalClean.bestMove);
+
+    HeuristicEval::clearSearchCache();
+    HeuristicSearch::storeTranspositionAtGeneration(
+        childNnueKey, 10, 5000, TtExact, Rules::Move{},
+        HeuristicSearch::transpositionGeneration(), 5000);
+    const auto nnueWithOwn = HeuristicEval::search(rootPos, 4, 0, nnueLimits);
+    QVERIFY2(nnueWithOwn.nodes < nnueClean.nodes,
+             qPrintable(QStringLiteral("Expected NNUE TT cutoff: %1 < %2")
+                            .arg(nnueWithOwn.nodes)
+                            .arg(nnueClean.nodes)));
+
+    // 3. Effective mode check: with no NNUE network loaded, useNnue=true falls
+    //    back to the classical evaluator and therefore shares the classical TT.
+    Nnue::unloadActiveNetwork();
+    HeuristicEval::clearSearchCache();
+    HeuristicSearch::storeTranspositionAtGeneration(
+        childClassicalKey, 10, 5000, TtExact, Rules::Move{},
+        HeuristicSearch::transpositionGeneration(), 5000);
+    const auto fallbackWithClassical =
+        HeuristicEval::search(rootPos, 4, 0, nnueLimits);
+    QVERIFY2(fallbackWithClassical.nodes < classicalClean.nodes,
+             "Fallback classical search should use classical TT key");
+}
+
+void NnueTest::testTtStaticEvalHalfmoveScalingConsistency() {
+    QTemporaryFile synthFile;
+    QString error;
+    const QString realPath = Nnue::findDefaultNetworkPath();
+    if (!realPath.isEmpty()) {
+        QVERIFY2(Nnue::loadActiveNetwork(realPath, &error), qPrintable(error));
+    } else {
+        QVERIFY(buildSyntheticNnueFile(synthFile, /*extremeFc0Bias=*/false));
+        QVERIFY2(Nnue::loadActiveNetwork(synthFile.fileName(), &error),
+                 qPrintable(error));
+    }
+    QVERIFY(Nnue::activeNetwork() != nullptr);
+
+    HeuristicEval::SearchLimits nnueLimits;
+    nnueLimits.singleThreaded = true;
+    nnueLimits.maxThreads = 1;
+    nnueLimits.useNnue = true;
+
+    // Same target position reachable at hm=0 (via capture d4xe5) and at
+    // hm=50, 89, 90, 99 (via quiet move Nc3-b1).
+    auto makeTarget = [](int hm) {
+        Rules r;
+        const bool ok = r.loadFen(QStringLiteral(
+            "rnb1kbnr/pppp1ppp/8/4P3/8/8/PPP1PPPP/RNBQKBNR b KQkq - %1 %2")
+                                      .arg(hm)
+                                      .arg(hm / 2 + 2));
+        Q_ASSERT(ok);
+        return r;
+    };
+    auto makeParent = [](int hm) {
+        Rules r;
+        if (hm == 0) {
+            const bool ok = r.loadFen(QStringLiteral(
+                "rnb1kbnr/pppp1ppp/8/4p3/3P4/8/PPP1PPPP/RNBQKBNR w KQkq - 0 1"));
+            Q_ASSERT(ok);
+            return r;
+        }
+        const bool ok = r.loadFen(QStringLiteral(
+            "rnb1kbnr/pppp1ppp/8/4P3/8/2N5/PPP1PPPP/R1BQKBNR w KQkq - %1 %2")
+                                      .arg(hm - 1)
+                                      .arg((hm - 1) / 2 + 2));
+        Q_ASSERT(ok);
+        return r;
+    };
+
+    const int clocks[] = {0, 50, 89, 90, 99};
+
+    // Unscaled static eval of target from Black's perspective at hm=0.
+    HeuristicEval::clearSearchCache();
+    const int unscaled =
+        HeuristicEval::search(makeTarget(0), 0, 0, nnueLimits).centipawns;
+    QVERIFY2(std::abs(unscaled) > 100,
+             qPrintable(QStringLiteral("Expected large imbalance, got %1")
+                            .arg(unscaled)));
+
+    // Notice HeuristicEval::search returns White-relative centipawns; target
+    // has Black to move, so side-to-move score is -unscaled.
+    const int unscaledStm = -unscaled;
+
+    // Cold scoreRootMoves(parent, 2, 0) populates TT staticEval for target(hm)
+    // inside negamax at ply 1. Every clock must cache the exact same unscaled
+    // static eval.
+    for (int hm : clocks) {
+        const Rules parent = makeParent(hm);
+        const Rules target = makeTarget(hm);
+        HeuristicEval::clearSearchCache();
+        (void)HeuristicEval::scoreRootMoves(parent, 2, 0, nnueLimits);
+        HeuristicSearch::TranspositionEntry entry;
+        QVERIFY(HeuristicSearch::probeTranspositionEntry(
+            HeuristicSearch::ttKeyForPosition(target, true), entry));
+        QVERIFY2(entry.staticEval != -32768,
+                 qPrintable(QStringLiteral("No cached staticEval at hm=%1").arg(hm)));
+        QCOMPARE(entry.staticEval, unscaledStm);
+    }
+
+    // Warm check in both directions (hm=0 -> target(hm), hm=99 -> target(hm))
+    // must leave the cached staticEval unscaled and produce the exact same
+    // depth-0 scaled score on target(hm) when worker correction history is clear.
+    for (int hm : clocks) {
+        const Rules target = makeTarget(hm);
+        const int expectedScaled = (unscaled * (200 - hm)) / 200;
+
+        HeuristicEval::clearSearchCache();
+        (void)HeuristicEval::scoreRootMoves(makeParent(0), 2, 0, nnueLimits);
+        (void)HeuristicEval::scoreRootMoves(makeParent(hm), 2, 0, nnueLimits);
+        HeuristicSearch::TranspositionEntry eFrom0;
+        QVERIFY(HeuristicSearch::probeTranspositionEntry(
+            HeuristicSearch::ttKeyForPosition(target, true), eFrom0));
+        QCOMPARE(eFrom0.staticEval, unscaledStm);
+
+        HeuristicEval::clearSearchCache();
+        (void)HeuristicEval::scoreRootMoves(makeParent(99), 2, 0, nnueLimits);
+        (void)HeuristicEval::scoreRootMoves(makeParent(hm), 2, 0, nnueLimits);
+        HeuristicSearch::TranspositionEntry eFrom99;
+        QVERIFY(HeuristicSearch::probeTranspositionEntry(
+            HeuristicSearch::ttKeyForPosition(target, true), eFrom99));
+        QCOMPARE(eFrom99.staticEval, unscaledStm);
+
+        HeuristicEval::clearSearchCache();
+        const int coldD0 =
+            HeuristicEval::search(target, 0, 0, nnueLimits).centipawns;
+        QCOMPARE(coldD0, expectedScaled);
+    }
+
+    // Exact endgame (KPK) and classical mode must NOT be attenuated.
+    Rules kpkWin;
+    QVERIFY(kpkWin.loadFen(QStringLiteral("8/8/8/8/8/4K3/4P3/4k3 w - - 99 60")));
+    HeuristicEval::clearSearchCache();
+    const auto kpkRes = HeuristicEval::search(kpkWin, 0, 0, nnueLimits);
+    QVERIFY(kpkRes.centipawns >= 400);
+
+    HeuristicEval::SearchLimits classicalLimits = nnueLimits;
+    classicalLimits.useNnue = false;
+    HeuristicEval::clearSearchCache();
+    const int class0 =
+        HeuristicEval::search(makeTarget(0), 0, 0, classicalLimits).centipawns;
+    HeuristicEval::clearSearchCache();
+    const int class99 =
+        HeuristicEval::search(makeTarget(99), 0, 0, classicalLimits).centipawns;
+    QCOMPARE(class99, class0);
 
     Nnue::unloadActiveNetwork();
 }

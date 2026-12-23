@@ -60,8 +60,26 @@ void clearPawnCache();
                                     const Rules::Move &killer1 = {});
 
 // Test helpers to inspect transposition table behavior.
+struct TranspositionEntry {
+    int depth = 0;
+    int score = 0;
+    int staticEval = 0;
+    int flag = 0;
+    uint8_t generation = 0;
+    Rules::Move move{};
+};
+
 void storeTransposition(quint64 key, int depth, int score, int flag,
                         const Rules::Move &move);
+void storeTranspositionAtGeneration(quint64 key, int depth, int score, int flag,
+                                    const Rules::Move &move, uint8_t generation,
+                                    int staticEval = -32768);
+[[nodiscard]] bool probeTranspositionEntry(quint64 key,
+                                           TranspositionEntry &outEntry);
+[[nodiscard]] uint8_t transpositionGeneration();
+void setTranspositionGeneration(uint8_t generation);
+void advanceTranspositionGeneration();
+[[nodiscard]] quint64 ttKeyForPosition(const Rules &rules, bool useNnue);
 // Writes the slot of `key` the way two workers interleaving on it would leave
 // it: the key word of the first entry with the payload of the second. A probe
 // has to reject it rather than hand the second payload to the first position.

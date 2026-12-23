@@ -204,10 +204,16 @@ int signatureCommand(int depth) {
         const auto result = HeuristicEval::search(rules, depth);
         const QString move =
             result.bestMove ? Rules::toUci(*result.bestMove) : QStringLiteral("-");
-        std::printf("%d %s %lld %d | %s\n", result.centipawns,
-                    move.toLatin1().constData(),
-                    static_cast<long long>(result.nodes),
-                    result.mateIn.value_or(0), fen.c_str());
+        if (result.mateIn.has_value()) {
+            std::printf("%d %s %lld %d | %s\n", result.centipawns,
+                        move.toLatin1().constData(),
+                        static_cast<long long>(result.nodes),
+                        *result.mateIn, fen.c_str());
+        } else {
+            std::printf("%d %s %lld - | %s\n", result.centipawns,
+                        move.toLatin1().constData(),
+                        static_cast<long long>(result.nodes), fen.c_str());
+        }
     }
     return 0;
 }
