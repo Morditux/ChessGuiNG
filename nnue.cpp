@@ -1238,7 +1238,9 @@ NNUE_TARGET_AVX2 std::int32_t forwardNetworkAvx2(
     const std::int32_t *fc0Bias, const std::int8_t *fc0WeightCol,
     const std::int32_t *fc1Bias, const std::int8_t *fc1WeightCol,
     std::int32_t fc2Bias, const std::int8_t *fc2Weight) {
-    alignas(64) std::array<std::uint8_t, L1> transformed{};
+    // Every byte of `transformed` is overwritten by the activation loop below;
+    // omit zero-initialization to avoid a dead 1536-byte memset per eval.
+    alignas(64) std::array<std::uint8_t, L1> transformed;
     constexpr int NumBlocks0 = L1 / 4;
     std::uint16_t nzBlocks[NumBlocks0 + 8];
     int nzCount = 0;
@@ -1288,39 +1290,45 @@ NNUE_TARGET_AVX2 std::int32_t forwardNetworkAvx2(
         }
     }
 
-    // Sparse fc0: 1536 -> 16 neurons, unrolled x2 with dual accumulator chains.
+    // Sparse fc0: 1536 -> 16 neurons, unrolled x4 with four accumulator chains.
     const auto *inputs32 = reinterpret_cast<const std::uint32_t *>(transformed.data());
     __m256i acc0a = _mm256_load_si256(reinterpret_cast<const __m256i *>(fc0Bias));
     __m256i acc1a = _mm256_load_si256(reinterpret_cast<const __m256i *>(fc0Bias + 8));
     __m256i acc0b = zero;
     __m256i acc1b = zero;
+    __m256i acc0c = zero;
+    __m256i acc1c = zero;
+    __m256i acc0d = zero;
+    __m256i acc1d = zero;
     const __m256i ones = _mm256_set1_epi16(1);
 
     int k = 0;
-    for (; k + 1 < nzCount; k += 2) {
-        const int b0 = nzBlocks[k];
-        const int b1 = nzBlocks[k + 1];
+    for (; k + 3 < nzCount; k += 4) {
+        const std::size_t b0 = nzBlocks[k];
+        const std::size_t b1 = nzBlocks[k + 1];
+        const std::size_t b2 = nzBlocks[k + 2];
+        const std::size_t b3 = nzBlocks[k + 3];
         const __m256i in0 = _mm256_set1_epi32(static_cast<std::int32_t>(inputs32[b0]));
         const __m256i in1 = _mm256_set1_epi32(static_cast<std::int32_t>(inputs32[b1]));
+        const __m256i in2 = _mm256_set1_epi32(static_cast<std::int32_t>(inputs32[b2]));
+        const __m256i in3 = _mm256_set1_epi32(static_cast<std::int32_t>(inputs32[b3]));
         const std::int8_t *col0 = fc0WeightCol + b0 * (L2Padded * 4);
         const std::int8_t *col1 = fc0WeightCol + b1 * (L2Padded * 4);
-        const __m256i p0a = _mm256_maddubs_epi16(
-            in0, _mm256_load_si256(reinterpret_cast<const __m256i *>(col0)));
-        const __m256i p1a = _mm256_maddubs_epi16(
-            in0, _mm256_load_si256(reinterpret_cast<const __m256i *>(col0 + 32)));
-        const __m256i p0b = _mm256_maddubs_epi16(
-            in1, _mm256_load_si256(reinterpret_cast<const __m256i *>(col1)));
-        const __m256i p1b = _mm256_maddubs_epi16(
-            in1, _mm256_load_si256(reinterpret_cast<const __m256i *>(col1 + 32)));
-        acc0a = _mm256_add_epi32(acc0a, _mm256_madd_epi16(p0a, ones));
-        acc1a = _mm256_add_epi32(acc1a, _mm256_madd_epi16(p1a, ones));
-        acc0b = _mm256_add_epi32(acc0b, _mm256_madd_epi16(p0b, ones));
-        acc1b = _mm256_add_epi32(acc1b, _mm256_madd_epi16(p1b, ones));
+        const std::int8_t *col2 = fc0WeightCol + b2 * (L2Padded * 4);
+        const std::int8_t *col3 = fc0WeightCol + b3 * (L2Padded * 4);
+        acc0a = _mm256_add_epi32(acc0a, _mm256_madd_epi16(_mm256_maddubs_epi16(in0, _mm256_load_si256(reinterpret_cast<const __m256i *>(col0))), ones));
+        acc1a = _mm256_add_epi32(acc1a, _mm256_madd_epi16(_mm256_maddubs_epi16(in0, _mm256_load_si256(reinterpret_cast<const __m256i *>(col0 + 32))), ones));
+        acc0b = _mm256_add_epi32(acc0b, _mm256_madd_epi16(_mm256_maddubs_epi16(in1, _mm256_load_si256(reinterpret_cast<const __m256i *>(col1))), ones));
+        acc1b = _mm256_add_epi32(acc1b, _mm256_madd_epi16(_mm256_maddubs_epi16(in1, _mm256_load_si256(reinterpret_cast<const __m256i *>(col1 + 32))), ones));
+        acc0c = _mm256_add_epi32(acc0c, _mm256_madd_epi16(_mm256_maddubs_epi16(in2, _mm256_load_si256(reinterpret_cast<const __m256i *>(col2))), ones));
+        acc1c = _mm256_add_epi32(acc1c, _mm256_madd_epi16(_mm256_maddubs_epi16(in2, _mm256_load_si256(reinterpret_cast<const __m256i *>(col2 + 32))), ones));
+        acc0d = _mm256_add_epi32(acc0d, _mm256_madd_epi16(_mm256_maddubs_epi16(in3, _mm256_load_si256(reinterpret_cast<const __m256i *>(col3))), ones));
+        acc1d = _mm256_add_epi32(acc1d, _mm256_madd_epi16(_mm256_maddubs_epi16(in3, _mm256_load_si256(reinterpret_cast<const __m256i *>(col3 + 32))), ones));
     }
-    __m256i acc0 = _mm256_add_epi32(acc0a, acc0b);
-    __m256i acc1 = _mm256_add_epi32(acc1a, acc1b);
-    if (k < nzCount) {
-        const int b = nzBlocks[k];
+    __m256i acc0 = _mm256_add_epi32(_mm256_add_epi32(acc0a, acc0b), _mm256_add_epi32(acc0c, acc0d));
+    __m256i acc1 = _mm256_add_epi32(_mm256_add_epi32(acc1a, acc1b), _mm256_add_epi32(acc1c, acc1d));
+    for (; k < nzCount; ++k) {
+        const std::size_t b = nzBlocks[k];
         const __m256i in = _mm256_set1_epi32(static_cast<std::int32_t>(inputs32[b]));
         const std::int8_t *col = fc0WeightCol + b * (L2Padded * 4);
         acc0 = _mm256_add_epi32(

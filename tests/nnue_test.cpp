@@ -580,6 +580,90 @@ void NnueTest::testSimdBackendsBitExact() {
                 QCOMPARE(net.evaluateBoardWithBackend(pos, backend), scalarScore);
             }
         }
+
+        // Incremental move sequences covering quiet moves, captures,
+        // promotions, en passant, castling, king moves and null move: verify
+        // accumulator values, PSQT and evaluation match a full refresh and the
+        // scalar backend at every single step.
+        struct SeqTest {
+            const char *fen;
+            std::vector<const char *> moves;
+            bool includeNullMove;
+        };
+        const SeqTest sequences[] = {
+            // Opening + castling + capture + king move
+            {"r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4",
+             {"e1g1", "e8g8", "c2c3", "d7d5", "e4d5", "f6d5", "f1e1", "g8h8"},
+             true},
+            // En passant capture
+            {"rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+             {"e5f6", "g8f6", "d2d4", "c7c5"},
+             false},
+            // Underpromotion & queen promotion with capture
+            {"3r4/2P3k1/8/8/8/8/6p1/4K2R w K - 0 1",
+             {"c7d8q", "g2g1n", "e1d2", "g7f7"},
+             false},
+            // Castling queenside
+            {"r3k2r/pppq1ppp/2n1bn2/3pp3/1b2P3/2NPBP2/PPPQ2PP/R3K2R w KQkq - 0 10",
+             {"e1c1", "e8c8", "a2a3", "b4c3", "d2c3"},
+             true},
+        };
+
+        for (const SeqTest &seq : sequences) {
+            Rules rules;
+            QVERIFY2(rules.loadFen(QString::fromLatin1(seq.fen)), seq.fen);
+            HeuristicSearch::FastBoard pos =
+                HeuristicSearch::FastBoard::fromRules(rules);
+            Nnue::Accumulator incAcc;
+            net.refreshAccumulator(pos, incAcc);
+
+            auto checkStep = [&](const HeuristicSearch::FastBoard &board,
+                                 const Nnue::Accumulator &acc) {
+                Nnue::Accumulator refAcc;
+                net.refreshAccumulator(board, refAcc);
+                QCOMPARE(acc.values, refAcc.values);
+                QCOMPARE(acc.psqt, refAcc.psqt);
+                const int incScore = net.evaluateFromAccumulator(board, acc);
+                const int scalarScore =
+                    net.evaluateBoardWithBackend(board, Nnue::SimdBackend::Scalar);
+                QCOMPARE(incScore, scalarScore);
+                for (const Nnue::SimdBackend backend : allBackends) {
+                    if (!Nnue::isSimdBackendSupported(backend)) {
+                        continue;
+                    }
+                    QCOMPARE(net.evaluateBoardWithBackend(board, backend),
+                             scalarScore);
+                }
+            };
+
+            checkStep(pos, incAcc);
+
+            for (const char *uci : seq.moves) {
+                const auto parsed = UciParser::parseMove(QString::fromLatin1(uci));
+                QVERIFY2(parsed.has_value(), uci);
+                const HeuristicSearch::FastColor mover =
+                    static_cast<HeuristicSearch::FastColor>(pos.sideToMove);
+                const HeuristicSearch::FastMove fmove =
+                    HeuristicSearch::toFastMove(*parsed);
+                HeuristicSearch::FastUndo undo;
+                QVERIFY2(pos.makeMove(fmove, undo), uci);
+                const Nnue::DirtyUpdate upd =
+                    Nnue::buildDirtyUpdate(fmove, undo, mover);
+                Nnue::Accumulator nextAcc;
+                net.updateAccumulator(pos, incAcc, upd, nextAcc);
+                incAcc = nextAcc;
+                checkStep(pos, incAcc);
+            }
+
+            if (seq.includeNullMove &&
+                !pos.isInCheck(static_cast<HeuristicSearch::FastColor>(pos.sideToMove))) {
+                HeuristicSearch::FastNullUndo nullUndo;
+                QVERIFY(pos.makeNullMove(nullUndo));
+                checkStep(pos, incAcc);
+                pos.unmakeNullMove(nullUndo);
+                checkStep(pos, incAcc);
+            }
+        }
     };
 
     // 1. Always test an extreme synthetic network (negative/saturated fc0Out).

@@ -30,6 +30,7 @@
 #include "kpkbitbase.h"
 #include "nnue.h"
 #include "rules.h"
+#include "uciparser.h"
 
 #include <QCoreApplication>
 #include <QString>
@@ -263,6 +264,91 @@ void runMicroBenchmarks(bool nnueLoaded) {
                                    Clock::now() - is).count();
             std::printf("  nnue evaluateFromAccumulator: %.3f us/call (checksum %lld)\n",
                         ius / Calls, incSink);
+
+            // Legal move sequence micro-benchmarks across openings, middlegames
+            // and endgames: measure update-only, update+inference, and
+            // inference-only separately for quiet moves and captures.
+            struct SeqCase {
+                const char *name;
+                const char *fen;
+                const char *uci;
+            };
+            const SeqCase seqCases[] = {
+                {"opening_quiet (startpos e2e4)", BenchSuite::Positions[0].fen, "e2e4"},
+                {"opening_quiet (qgd h2h3)", BenchSuite::Positions[3].fen, "h2h3"},
+                {"opening_cap   (qgd d4c5)", "r1bq1rk1/pp2bppp/2n1pn2/2pp4/2PP4/2N2N2/PP2BPPP/R2QKB1R w KQ - 0 10", "d4c5"},
+                {"middle_quiet  (iqp h2h3)", BenchSuite::Positions[16].fen, "h2h3"},
+                {"middle_cap    (kiwipete d5e6)", BenchSuite::Positions[6].fen, "d5e6"},
+                {"endgame_quiet (rook h4h5)", BenchSuite::Positions[24].fen, "h4h5"},
+                {"endgame_cap   (minor c3d5)", "8/pp3kpp/2p1b3/3p4/3P1P2/2P1N3/PP4PP/6K1 w - - 0 30", "e3d5"},
+            };
+            constexpr int SeqCalls = 100000;
+            std::printf("\n  NNUE legal-move sequence micro-benchmarks (%d calls each):\n",
+                        SeqCalls);
+            for (const SeqCase &sc : seqCases) {
+                Rules seqRules;
+                if (!seqRules.loadFen(QString::fromLatin1(sc.fen))) {
+                    continue;
+                }
+                const auto parsed = UciParser::parseMove(QString::fromLatin1(sc.uci));
+                if (!parsed.has_value()) {
+                    continue;
+                }
+                HeuristicSearch::FastBoard before =
+                    HeuristicSearch::FastBoard::fromRules(seqRules);
+                const HeuristicSearch::FastColor mover =
+                    static_cast<HeuristicSearch::FastColor>(before.sideToMove);
+                const HeuristicSearch::FastMove fmove =
+                    HeuristicSearch::toFastMove(*parsed);
+                HeuristicSearch::FastBoard after = before;
+                HeuristicSearch::FastUndo undo;
+                if (!after.makeMove(fmove, undo)) {
+                    continue;
+                }
+                const Nnue::DirtyUpdate upd =
+                    Nnue::buildDirtyUpdate(fmove, undo, mover);
+                Nnue::Accumulator srcAcc;
+                Nnue::Accumulator dstAcc;
+                net->refreshAccumulator(before, srcAcc);
+                net->updateAccumulator(after, srcAcc, upd, dstAcc);
+
+                // Inference only on child position.
+                long long infSink = 0;
+                const auto tInf = Clock::now();
+                for (int i = 0; i < SeqCalls; ++i) {
+                    infSink += net->evaluateFromAccumulator(after, dstAcc);
+                }
+                const double infUs =
+                    std::chrono::duration<double, std::micro>(Clock::now() - tInf).count() /
+                    SeqCalls;
+
+                // Update only (both perspectives).
+                long long updSink = 0;
+                const auto tUpd = Clock::now();
+                for (int i = 0; i < SeqCalls; ++i) {
+                    net->updateAccumulator(after, srcAcc, upd, dstAcc);
+                    updSink += dstAcc.psqt[0][0];
+                }
+                const double updUs =
+                    std::chrono::duration<double, std::micro>(Clock::now() - tUpd).count() /
+                    SeqCalls;
+
+                // Update + inference.
+                long long bothSink = 0;
+                const auto tBoth = Clock::now();
+                for (int i = 0; i < SeqCalls; ++i) {
+                    net->updateAccumulator(after, srcAcc, upd, dstAcc);
+                    bothSink += net->evaluateFromAccumulator(after, dstAcc);
+                }
+                const double bothUs =
+                    std::chrono::duration<double, std::micro>(Clock::now() - tBoth).count() /
+                    SeqCalls;
+
+                std::printf("    %-32s  upd=%.3f  inf=%.3f  upd+inf=%.3f us  (sub=%d add=%d, chk=%lld)\n",
+                            sc.name, updUs, infUs, bothUs,
+                            upd.removedCount, upd.addedCount,
+                            infSink + updSink + bothSink);
+            }
         }
     }
 }
