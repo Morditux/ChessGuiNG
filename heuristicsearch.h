@@ -42,6 +42,14 @@ constexpr int MaxMoves = 256;
 int evaluateBoard(const FastBoard &pos, bool inCheck,
                   HeuristicEval::EvalBreakdown *breakdown);
 
+// Runtime POPCNT dispatch helpers for tests and verification.
+enum class ClassicalEvalBackend { Auto, Generic, Popcnt };
+[[nodiscard]] bool classicalEvalHasPopcntDispatch();
+[[nodiscard]] bool classicalEvalRuntimeHasPopcnt();
+int evaluateBoardWithBackend(const FastBoard &pos, bool inCheck,
+                             HeuristicEval::EvalBreakdown *breakdown,
+                             ClassicalEvalBackend backend);
+
 // Drops the cache of pawn-structure scores the evaluation keeps by pawn key,
 // which the search does together with its own caches.
 void clearPawnCache();

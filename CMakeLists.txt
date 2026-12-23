@@ -338,6 +338,22 @@ elseif (NOT _chessgui_cpu_arch STREQUAL "portable")
             "Expected one of: portable, x86-64-v3, native.")
 endif()
 
+# Portable x86-64 builds add a single POPCNT-specialized translation unit for
+# the classical evaluator, dispatched once at runtime when the CPU supports it.
+if (_chessgui_cpu_arch STREQUAL "portable" AND NOT MSVC AND
+    CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X64")
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-mpopcnt" _chessgui_has_mpopcnt)
+    if (_chessgui_has_mpopcnt)
+        target_sources(chesscore PRIVATE heuristiceval_popcnt.cpp)
+        set_source_files_properties(heuristiceval_popcnt.cpp PROPERTIES
+                COMPILE_OPTIONS "-mpopcnt")
+        target_compile_definitions(chesscore PRIVATE
+                CHESSGUI_HAVE_POPCNT_DISPATCH=1)
+        message(STATUS "Classical evaluator: runtime POPCNT dispatch enabled")
+    endif()
+endif()
+
 # The opening book resource is embedded once here and is available to every
 # target linking chesscore.
 qt_add_resources(chesscore "ChessGui_core_book_resources"

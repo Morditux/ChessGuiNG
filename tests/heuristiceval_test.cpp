@@ -307,6 +307,7 @@ private slots:
     void testCheckInfoMatchesGivesCheck();
     void testRootCheckmateBeatsFiftyMoveDraw();
     void testTranspositionGenerationWraparound();
+    void testClassicalEvalPopcntMatchesGeneric();
 };
 
 void HeuristicEvalTest::testInitialPositionIsBalanced() {
@@ -3311,6 +3312,77 @@ void HeuristicEvalTest::testTranspositionGenerationWraparound() {
     }
 
     HeuristicSearch::clearCaches();
+}
+
+void HeuristicEvalTest::testClassicalEvalPopcntMatchesGeneric() {
+    HeuristicEval::resetParams();
+    HeuristicSearch::clearCaches();
+
+    const char *fens[] = {
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "2kr3r/pppq1ppp/2n1bn2/3pp3/1b2P3/2NPBP2/PPPQ2PP/2KR1BNR w - - 2 10",
+        "r1bq1rk1/pp2bppp/2np1n2/4p3/2P1P3/2N2N2/PP2BPPP/R1BQ1RK1 w - - 2 9",
+        "8/5pk1/6p1/3R4/1r5P/6P1/5PK1/8 w - - 0 40",
+        "8/pp3pk1/2p3p1/4b2p/4P2P/2P2PP1/PP1B2K1/8 w - - 0 32",
+        "7k/8/8/8/8/8/7P/5B1K w - - 0 1",
+        "4k3/8/4K3/4P3/8/8/8/8 w - - 0 50",
+        "4k3/8/8/8/8/8/2NN4/4K3 w - - 0 1",
+        "4k3/8/8/8/8/8/8/KBB4b w - - 0 1",
+        "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+        "8/5pk1/4p1p1/3pP1P1/2pP1P2/2P5/4K3/8 w - - 0 45",
+        "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4",
+    };
+
+    for (const char *fen : fens) {
+        Rules rules;
+        QVERIFY(rules.loadFen(QString::fromLatin1(fen)));
+        const auto pos = HeuristicSearch::FastBoard::fromRules(rules);
+        const bool inCheck =
+            pos.isInCheck(static_cast<HeuristicSearch::FastColor>(pos.sideToMove));
+
+        HeuristicEval::EvalBreakdown genericBd;
+        HeuristicEval::EvalBreakdown popcntBd;
+        HeuristicEval::EvalBreakdown autoBd;
+
+        HeuristicSearch::clearPawnCache();
+        const int genericScore = HeuristicSearch::evaluateBoardWithBackend(
+            pos, inCheck, &genericBd, HeuristicSearch::ClassicalEvalBackend::Generic);
+        HeuristicSearch::clearPawnCache();
+        const int popcntScore = HeuristicSearch::evaluateBoardWithBackend(
+            pos, inCheck, &popcntBd, HeuristicSearch::ClassicalEvalBackend::Popcnt);
+        HeuristicSearch::clearPawnCache();
+        const int autoScore = HeuristicSearch::evaluateBoardWithBackend(
+            pos, inCheck, &autoBd, HeuristicSearch::ClassicalEvalBackend::Auto);
+
+        QCOMPARE(popcntScore, genericScore);
+        QCOMPARE(autoScore, genericScore);
+        QCOMPARE(popcntBd.material, genericBd.material);
+        QCOMPARE(popcntBd.placement, genericBd.placement);
+        QCOMPARE(popcntBd.pawns, genericBd.pawns);
+        QCOMPARE(popcntBd.space, genericBd.space);
+        QCOMPARE(popcntBd.mobility, genericBd.mobility);
+        QCOMPARE(popcntBd.kingSafety, genericBd.kingSafety);
+        QCOMPARE(popcntBd.threats, genericBd.threats);
+        QCOMPARE(popcntBd.outposts, genericBd.outposts);
+        QCOMPARE(popcntBd.badBishops, genericBd.badBishops);
+        QCOMPARE(popcntBd.connectedRooks, genericBd.connectedRooks);
+        QCOMPARE(popcntBd.mopUp, genericBd.mopUp);
+        QCOMPARE(popcntBd.tempo, genericBd.tempo);
+        QCOMPARE(popcntBd.inCheck, genericBd.inCheck);
+        QCOMPARE(popcntBd.scaleFactor, genericBd.scaleFactor);
+        QCOMPARE(popcntBd.total, genericBd.total);
+
+        // Warm pawn cache cross-check: POPCNT writes, generic reads (and vice versa).
+        const int genericWarm = HeuristicSearch::evaluateBoardWithBackend(
+            pos, inCheck, nullptr, HeuristicSearch::ClassicalEvalBackend::Generic);
+        QCOMPARE(genericWarm, genericScore);
+    }
+
+    // Check dispatch status matches x86-64 portable build expectation.
+#if defined(CHESSGUI_HAVE_POPCNT_DISPATCH) && !defined(__POPCNT__)
+    QVERIFY(HeuristicSearch::classicalEvalHasPopcntDispatch());
+#endif
 }
 
 QTEST_MAIN(HeuristicEvalTest)

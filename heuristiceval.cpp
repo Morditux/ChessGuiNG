@@ -18,7 +18,35 @@
 #include <optional>
 #include <vector>
 
+#if defined(CHESSGUI_HAVE_POPCNT_DISPATCH) && !defined(__POPCNT__)
+#define CHESSGUI_POPCNT_RUNTIME_DISPATCH 1
+#else
+#define CHESSGUI_POPCNT_RUNTIME_DISPATCH 0
+#endif
+
 using namespace HeuristicSearch;
+
+#if defined(CHESSGUI_HAVE_POPCNT_DISPATCH)
+namespace HeuristicSearch::EvalDetail {
+
+struct SharedPawnEntry {
+    int structureMG = 0;
+    int structureEG = 0;
+    int spaceMG = 0;
+    int spaceEG = 0;
+    Bitboard passed = 0;
+};
+
+[[nodiscard]] const HeuristicEval::EvalParams &activeEvalParams();
+[[nodiscard]] bool lookupPawnCache(quint64 key, SharedPawnEntry *entry);
+void storePawnCache(quint64 key, const SharedPawnEntry &entry);
+
+bool tryEvaluateExactEndgamePopcnt(const FastBoard &pos, int &whiteOut);
+int evaluateBoardPopcnt(const FastBoard &pos, bool inCheck,
+                        HeuristicEval::EvalBreakdown *breakdown);
+
+} // namespace HeuristicSearch::EvalDetail
+#endif
 
 namespace {
 
@@ -26,6 +54,7 @@ constexpr int MateScore = HeuristicEval::MateScore;
 constexpr int MaxPhase = 24;
 constexpr int ScaleNormal = 64;
 
+#ifndef CHESSGUI_EVAL_POPCNT_VARIANT
 // The active weights, published through HeuristicEval::params() and guarded
 // by activeParamsMutex. Search and evaluation calls bind a thread-local copy
 // via ScopedEvalParamsSnapshot so concurrent setParams() calls never race.
@@ -36,6 +65,11 @@ thread_local const HeuristicEval::EvalParams *t_paramsSnapshot = nullptr;
 inline const HeuristicEval::EvalParams &currentEvalParams() {
     return t_paramsSnapshot != nullptr ? *t_paramsSnapshot : activeParams;
 }
+#else
+inline const HeuristicEval::EvalParams &currentEvalParams() {
+    return HeuristicSearch::EvalDetail::activeEvalParams();
+}
+#endif
 
 #define P (currentEvalParams())
 
@@ -732,6 +766,7 @@ struct PawnEntry {
     Bitboard passed = 0;
 };
 
+#ifndef CHESSGUI_EVAL_POPCNT_VARIANT
 class PawnCache {
 public:
     static PawnCache &instance() {
@@ -798,6 +833,7 @@ private:
     static constexpr quint64 Mask = (quint64{1} << Bits) - 1;
     std::array<Slot, static_cast<std::size_t>(quint64{1} << Bits)> slots_{};
 };
+#endif
 
 PawnEntry computePawnEntry(const FastBoard &pos, Bitboard whitePawnAtt,
                            Bitboard blackPawnAtt) {
@@ -1458,15 +1494,7 @@ EndgameScale endgameScale(const FastBoard &pos, FastColor strong) {
     return scale;
 }
 
-} // namespace
-
-namespace HeuristicSearch {
-
-void clearPawnCache() {
-    PawnCache::instance().clear();
-}
-
-bool tryEvaluateExactEndgame(const FastBoard &pos, int &whiteOut) {
+bool tryEvaluateExactEndgameImpl(const FastBoard &pos, int &whiteOut) {
     const Bitboard majorsAndPawns =
         pos.byType[Pawn] | pos.byType[Rook] | pos.byType[Queen];
     if (majorsAndPawns == 0 && isInsufficientMaterial(pos)) {
@@ -1491,10 +1519,10 @@ bool tryEvaluateExactEndgame(const FastBoard &pos, int &whiteOut) {
     return false;
 }
 
-int evaluateBoard(const FastBoard &pos, bool inCheck,
-                  HeuristicEval::EvalBreakdown *breakdown) {
+int evaluateBoardImpl(const FastBoard &pos, bool inCheck,
+                      HeuristicEval::EvalBreakdown *breakdown) {
     int exactEndgame = 0;
-    if (tryEvaluateExactEndgame(pos, exactEndgame)) {
+    if (tryEvaluateExactEndgameImpl(pos, exactEndgame)) {
         if (breakdown != nullptr) {
             breakdown->total = exactEndgame;
         }
@@ -1509,10 +1537,27 @@ int evaluateBoard(const FastBoard &pos, bool inCheck,
     evaluateMaterialAndPlacement(pos, &material, &placement);
 
     PawnEntry pawnEntry;
+#ifndef CHESSGUI_EVAL_POPCNT_VARIANT
     if (!PawnCache::instance().lookup(pos.pawnHash, &pawnEntry)) {
         pawnEntry = computePawnEntry(pos, att.by[White][Pawn], att.by[Black][Pawn]);
         PawnCache::instance().store(pos.pawnHash, pawnEntry);
     }
+#else
+    HeuristicSearch::EvalDetail::SharedPawnEntry sharedEntry;
+    if (HeuristicSearch::EvalDetail::lookupPawnCache(pos.pawnHash, &sharedEntry)) {
+        pawnEntry.structure = {sharedEntry.structureMG, sharedEntry.structureEG};
+        pawnEntry.space = {sharedEntry.spaceMG, sharedEntry.spaceEG};
+        pawnEntry.passed = sharedEntry.passed;
+    } else {
+        pawnEntry = computePawnEntry(pos, att.by[White][Pawn], att.by[Black][Pawn]);
+        sharedEntry = {pawnEntry.structure.middleGame,
+                       pawnEntry.structure.endGame,
+                       pawnEntry.space.middleGame,
+                       pawnEntry.space.endGame,
+                       pawnEntry.passed};
+        HeuristicSearch::EvalDetail::storePawnCache(pos.pawnHash, sharedEntry);
+    }
+#endif
     TaperedScore pawns = pawnEntry.structure;
     pawns += evaluatePassedPawns(pos, att, pawnEntry.passed);
 
@@ -1573,6 +1618,147 @@ int evaluateBoard(const FastBoard &pos, bool inCheck,
         breakdown->total = value;
     }
     return value;
+}
+
+} // namespace
+
+#ifdef CHESSGUI_EVAL_POPCNT_VARIANT
+
+namespace HeuristicSearch::EvalDetail {
+
+bool tryEvaluateExactEndgamePopcnt(const FastBoard &pos, int &whiteOut) {
+    return tryEvaluateExactEndgameImpl(pos, whiteOut);
+}
+
+int evaluateBoardPopcnt(const FastBoard &pos, bool inCheck,
+                        HeuristicEval::EvalBreakdown *breakdown) {
+    return evaluateBoardImpl(pos, inCheck, breakdown);
+}
+
+} // namespace HeuristicSearch::EvalDetail
+
+#else
+
+namespace HeuristicSearch {
+
+#if defined(CHESSGUI_HAVE_POPCNT_DISPATCH)
+namespace EvalDetail {
+
+const HeuristicEval::EvalParams &activeEvalParams() {
+    return currentEvalParams();
+}
+
+bool lookupPawnCache(quint64 key, SharedPawnEntry *entry) {
+    PawnEntry local;
+    if (!PawnCache::instance().lookup(key, &local)) {
+        return false;
+    }
+    entry->structureMG = local.structure.middleGame;
+    entry->structureEG = local.structure.endGame;
+    entry->spaceMG = local.space.middleGame;
+    entry->spaceEG = local.space.endGame;
+    entry->passed = local.passed;
+    return true;
+}
+
+void storePawnCache(quint64 key, const SharedPawnEntry &entry) {
+    PawnEntry local;
+    local.structure = {entry.structureMG, entry.structureEG};
+    local.space = {entry.spaceMG, entry.spaceEG};
+    local.passed = entry.passed;
+    PawnCache::instance().store(key, local);
+}
+
+} // namespace EvalDetail
+#endif
+
+#if CHESSGUI_POPCNT_RUNTIME_DISPATCH
+namespace {
+
+using EvaluateBoardFn = int (*)(const FastBoard &, bool,
+                                HeuristicEval::EvalBreakdown *);
+using TryExactEndgameFn = bool (*)(const FastBoard &, int &);
+
+bool detectPopcntSupport() {
+    return __builtin_cpu_supports("popcnt");
+}
+
+EvaluateBoardFn resolveEvaluateBoardFn() {
+    static const EvaluateBoardFn fn = detectPopcntSupport()
+                                          ? &EvalDetail::evaluateBoardPopcnt
+                                          : &evaluateBoardImpl;
+    return fn;
+}
+
+TryExactEndgameFn resolveTryExactEndgameFn() {
+    static const TryExactEndgameFn fn =
+        detectPopcntSupport() ? &EvalDetail::tryEvaluateExactEndgamePopcnt
+                              : &tryEvaluateExactEndgameImpl;
+    return fn;
+}
+
+} // namespace
+#endif
+
+void clearPawnCache() {
+    PawnCache::instance().clear();
+}
+
+bool tryEvaluateExactEndgame(const FastBoard &pos, int &whiteOut) {
+#if CHESSGUI_POPCNT_RUNTIME_DISPATCH
+    return resolveTryExactEndgameFn()(pos, whiteOut);
+#else
+    return tryEvaluateExactEndgameImpl(pos, whiteOut);
+#endif
+}
+
+int evaluateBoard(const FastBoard &pos, bool inCheck,
+                  HeuristicEval::EvalBreakdown *breakdown) {
+#if CHESSGUI_POPCNT_RUNTIME_DISPATCH
+    return resolveEvaluateBoardFn()(pos, inCheck, breakdown);
+#else
+    return evaluateBoardImpl(pos, inCheck, breakdown);
+#endif
+}
+
+bool classicalEvalHasPopcntDispatch() {
+#if CHESSGUI_POPCNT_RUNTIME_DISPATCH
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool classicalEvalRuntimeHasPopcnt() {
+#if defined(__POPCNT__)
+    return true;
+#elif CHESSGUI_POPCNT_RUNTIME_DISPATCH
+    static const bool supported = detectPopcntSupport();
+    return supported;
+#else
+    return false;
+#endif
+}
+
+int evaluateBoardWithBackend(const FastBoard &pos, bool inCheck,
+                             HeuristicEval::EvalBreakdown *breakdown,
+                             ClassicalEvalBackend backend) {
+#if CHESSGUI_POPCNT_RUNTIME_DISPATCH
+    switch (backend) {
+    case ClassicalEvalBackend::Generic:
+        return evaluateBoardImpl(pos, inCheck, breakdown);
+    case ClassicalEvalBackend::Popcnt:
+        return detectPopcntSupport()
+                   ? EvalDetail::evaluateBoardPopcnt(pos, inCheck, breakdown)
+                   : evaluateBoardImpl(pos, inCheck, breakdown);
+    case ClassicalEvalBackend::Auto:
+        break;
+    }
+    return evaluateBoard(pos, inCheck, breakdown);
+#else
+    (void)backend;
+    return evaluateBoardImpl(pos, inCheck, breakdown);
+#endif
 }
 
 bool hasAnyLegalMove(const Rules &rules) {
@@ -1665,3 +1851,5 @@ double HeuristicEval::centipawnsToPercentage(double cp) {
 double HeuristicEval::evaluateDisplayPercentage(const Rules &rules) {
     return centipawnsToPercentage(static_cast<double>(evaluateCentipawns(rules)));
 }
+
+#endif // CHESSGUI_EVAL_POPCNT_VARIANT
