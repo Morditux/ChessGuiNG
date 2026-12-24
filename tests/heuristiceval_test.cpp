@@ -308,6 +308,7 @@ private slots:
     void testRootCheckmateBeatsFiftyMoveDraw();
     void testTranspositionGenerationWraparound();
     void testClassicalEvalPopcntMatchesGeneric();
+    void testFastBoardGenerateQuietChecksMatchesFiltered();
 };
 
 void HeuristicEvalTest::testInitialPositionIsBalanced() {
@@ -3383,6 +3384,169 @@ void HeuristicEvalTest::testClassicalEvalPopcntMatchesGeneric() {
 #if defined(CHESSGUI_HAVE_POPCNT_DISPATCH) && !defined(__POPCNT__)
     QVERIFY(HeuristicSearch::classicalEvalHasPopcntDispatch());
 #endif
+}
+
+void HeuristicEvalTest::testFastBoardGenerateQuietChecksMatchesFiltered() {
+    using namespace HeuristicSearch;
+
+    const auto assertMatches = [](const FastBoard &fb, const QString &label) {
+        const CheckInfo ci = fb.computeCheckInfo();
+        FastMove quietAll[MaxMoves];
+        const int allCount = fb.generateQuietMoves(quietAll);
+        FastMove expected[MaxMoves];
+        int expCount = 0;
+        for (int i = 0; i < allCount; ++i) {
+            if (fb.givesCheck(quietAll[i], ci)) {
+                expected[expCount++] = quietAll[i];
+            }
+        }
+        FastMove actual[MaxMoves];
+        const int actCount = fb.generateQuietChecks(actual, ci);
+        if (actCount != expCount) {
+            QFAIL(qPrintable(
+                QStringLiteral("%1: count mismatch actual=%2 expected=%3")
+                    .arg(label)
+                    .arg(actCount)
+                    .arg(expCount)));
+        }
+        for (int i = 0; i < expCount; ++i) {
+            if (actual[i] != expected[i]) {
+                QFAIL(qPrintable(
+                    QStringLiteral("%1: move[%2] mismatch actual=%3 expected=%4")
+                        .arg(label)
+                        .arg(i)
+                        .arg(QString::number(actual[i], 16),
+                             QString::number(expected[i], 16))));
+            }
+        }
+    };
+
+    struct Case {
+        const char *label;
+        const char *fen;
+        const char *mustContainUci;
+        const char *mustExcludeUci;
+    };
+    const Case cases[] = {
+        // White pawn single/double push discovered check by rook on 2nd rank.
+        {"white_pawn_disc_rank2", "8/8/8/8/8/8/R3P2k/K7 w - - 0 1", "e2e3", nullptr},
+        {"white_pawn_disc_double", "8/8/8/8/8/8/R3P2k/K7 w - - 0 1", "e2e4", nullptr},
+        // Black pawn single/double push discovered check by rook on 7th rank.
+        {"black_pawn_disc_rank7", "k7/r3p2K/8/8/8/8/8/8 b - - 0 1", "e7e6", nullptr},
+        {"black_pawn_disc_double", "k7/r3p2K/8/8/8/8/8/8 b - - 0 1", "e7e5", nullptr},
+        // Pawn blocker on same file as enemy king cannot discover check by pushing.
+        {"pawn_same_file_blocker", "4k3/8/8/8/8/8/4P3/4R2K w - - 0 1", nullptr, "e2e3"},
+        // Rook blocker in front of diagonal Bishop: moves off diagonal (discovered) and to h4 (both).
+        {"rook_blocker_direct_and_disc", "7k/8/8/8/3R4/8/8/B6K w - - 0 1", "d4d8", nullptr},
+        {"rook_blocker_off_diag", "7k/8/8/8/3R4/8/8/B6K w - - 0 1", "d4d5", nullptr},
+        // Bishop blocker in front of Rook on rank.
+        {"bishop_blocker_disc", "8/8/8/8/R2B3k/8/8/7K w - - 0 1", "d4e5", nullptr},
+        // Knight discovered & double check.
+        // Double check (knight leaves e-file discovering rook check AND checks king on f6).
+        {"knight_double_check", "4k3/8/8/8/4N3/8/8/4R2K w - - 0 1", "e4f6", nullptr},
+        // King discovered check.
+        {"king_disc_check", "7k/8/8/8/8/8/R3K3/8 w - - 0 1", nullptr, nullptr},
+        {"king_disc_rank2", "8/8/8/8/8/8/R3K2k/8 w - - 0 1", "e2e3", nullptr},
+        // Own pinned piece giving check (both legal along pin ray and pseudo-legal off pin ray).
+        {"pinned_rook_check_legal", "4k3/8/8/8/8/8/8/K2R3r w - - 0 1", "d1e1", nullptr},
+        {"pinned_bishop_check_pseudo", "8/8/4k3/8/8/8/8/KB5r w - - 0 1", "b1a2", nullptr},
+        // Castling giving rook check (all four castlings).
+        {"white_oo_check", "5k2/8/8/8/8/8/8/4K2R w K - 0 1", "e1g1", nullptr},
+        {"white_ooo_check", "3k4/8/8/8/8/8/8/R3K3 w Q - 0 1", "e1c1", nullptr},
+        {"black_oo_check", "4k2r/8/8/8/8/8/8/5K2 b k - 0 1", "e8g8", nullptr},
+        {"black_ooo_check", "r3k3/8/8/8/8/8/8/3K4 b q - 0 1", "e8c8", nullptr},
+        // Castling blocked from giving check.
+        {"white_oo_blocked", "5k2/8/8/8/8/5p2/8/4K2R w K - 0 1", nullptr, "e1g1"},
+        // Quiet promotion excluded (promotions are tactical).
+        {"quiet_promo_excluded", "4k3/P7/8/8/8/8/8/7K w - - 0 1", nullptr, "a7a8q"},
+        // En passant discovered check excluded (EP is tactical).
+        {"ep_disc_excluded", "8/8/8/R2pP2k/8/8/8/7K w - d6 0 1", nullptr, "e5d6"},
+        // Complex middlegame / castling rights.
+        {"kiwipete", "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", nullptr, nullptr},
+        {"pos4", "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", nullptr, nullptr},
+        {"pos5", "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8", nullptr, nullptr},
+    };
+
+    for (const Case &c : cases) {
+        Rules rules;
+        QVERIFY2(rules.loadFen(QString::fromLatin1(c.fen)), c.label);
+        const FastBoard fb = FastBoard::fromRules(rules);
+        assertMatches(fb, QString::fromLatin1(c.label));
+
+        const CheckInfo ci = fb.computeCheckInfo();
+        FastMove actual[MaxMoves];
+        const int actCount = fb.generateQuietChecks(actual, ci);
+        const auto containsUci = [&](const char *uciStr) {
+            const auto parsed = UciParser::parseMove(QString::fromLatin1(uciStr));
+            if (!parsed.has_value()) {
+                return false;
+            }
+            const FastMove target = toFastMove(*parsed);
+            for (int i = 0; i < actCount; ++i) {
+                if (actual[i] == target) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (c.mustContainUci != nullptr) {
+            QVERIFY2(containsUci(c.mustContainUci),
+                     qPrintable(QStringLiteral("%1 missing %2")
+                                    .arg(QString::fromLatin1(c.label),
+                                         QString::fromLatin1(c.mustContainUci))));
+        }
+        if (c.mustExcludeUci != nullptr) {
+            QVERIFY2(!containsUci(c.mustExcludeUci),
+                     qPrintable(QStringLiteral("%1 unexpectedly contains %2")
+                                    .arg(QString::fromLatin1(c.label),
+                                         QString::fromLatin1(c.mustExcludeUci))));
+        }
+    }
+
+    // Reproducible pseudo-random games verifying exact list equality at every
+    // non-check position (and also exercising check positions for robustness).
+    quint64 rng = 0xD1B54A32D192ED03ULL;
+    const auto nextRand = [&rng]() -> quint64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return rng;
+    };
+    const char *starts[] = {
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/2N2N2/PPPP1PPP/R1BQK2R w KQkq - 4 4",
+    };
+
+    int positionsChecked = 0;
+    for (int game = 0; game < 100; ++game) {
+        Rules rules;
+        QVERIFY(rules.loadFen(QString::fromLatin1(starts[game % 4])));
+        FastBoard fb = FastBoard::fromRules(rules);
+        for (int ply = 0; ply < 80; ++ply) {
+            if (!fb.isInCheck(static_cast<FastColor>(fb.sideToMove))) {
+                assertMatches(fb, QStringLiteral("game %1 ply %2").arg(game).arg(ply));
+                ++positionsChecked;
+            }
+            FastMove moves[MaxMoves];
+            const int pseudoCount = fb.generatePseudoLegalMoves(moves);
+            FastMove legal[MaxMoves];
+            int legalCount = 0;
+            const CheckState cs = fb.computeCheckState();
+            for (int i = 0; i < pseudoCount; ++i) {
+                if (fb.isLegalMove(moves[i], cs)) {
+                    legal[legalCount++] = moves[i];
+                }
+            }
+            if (legalCount == 0) {
+                break;
+            }
+            FastUndo undo;
+            QVERIFY(fb.makeMove(legal[nextRand() % static_cast<quint64>(legalCount)], undo));
+        }
+    }
+    QVERIFY(positionsChecked > 2000);
 }
 
 QTEST_MAIN(HeuristicEvalTest)

@@ -1372,6 +1372,10 @@ public:
     }
 
     int maxPrunedGain() const { return maxPrunedGain_; }
+    Bitboard ensureAndGetPinned() {
+        ensurePinned();
+        return cs_.pinned;
+    }
 
 private:
     inline void ensurePinned() {
@@ -1859,14 +1863,23 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
         std::abs(standPatBaseline) < MateThreshold &&
         pos.kingSq[oppositeColor(side)] < 64) {
         constexpr int MaxQuietChecks = 8;
-        const CheckState qcs{Bitboard{0}, pos.computePinned(Bitboard{0})};
+        const CheckInfo &qci = ensureCheckInfo();
         FastMove quietRaw[MaxMoves];
-        const int quietCount = pos.generateQuietMoves(quietRaw);
+        const int quietCount = pos.generateQuietChecks(quietRaw, qci);
+        bool qcsReady = false;
+        CheckState qcs{Bitboard{0}, Bitboard{0}};
+        auto ensureQcs = [&]() -> const CheckState & {
+            if (!qcsReady) {
+                qcs.pinned = picker.ensureAndGetPinned();
+                qcsReady = true;
+            }
+            return qcs;
+        };
         int quietChecksSearched = 0;
 
-        auto tryQuietCheck = [&](FastMove move) -> bool {
-            if (!pos.givesCheck(move, ensureCheckInfo()) ||
-                !pos.isLegalMove(move, qcs) ||
+        auto tryQuietCheck = [&](FastMove move, bool knownCheck) -> bool {
+            if ((!knownCheck && !pos.givesCheck(move, qci)) ||
+                !pos.isLegalMove(move, ensureQcs()) ||
                 !seeGe(pos, move, 0)) {
                 return false;
             }
@@ -1909,7 +1922,7 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
         bool doneQuietChecks = false;
         if (ttMove != NoFastMove && !isTacticalMove(pos, ttMove) &&
             pos.isPseudoLegalMove(ttMove)) {
-            doneQuietChecks = tryQuietCheck(ttMove);
+            doneQuietChecks = tryQuietCheck(ttMove, /*knownCheck=*/false);
         }
         for (int i = 0;
              !doneQuietChecks && i < quietCount &&
@@ -1919,7 +1932,7 @@ int quiescence(FastBoard &pos, int depth, int alpha, int beta, int ply,
             if (move == ttMove) {
                 continue;
             }
-            doneQuietChecks = tryQuietCheck(move);
+            doneQuietChecks = tryQuietCheck(move, /*knownCheck=*/true);
         }
         if (state.stopped) {
             return 0;

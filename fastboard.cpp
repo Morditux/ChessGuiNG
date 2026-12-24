@@ -1252,6 +1252,198 @@ int FastBoard::generateQuietMoves(FastMove *moves) const {
     return static_cast<int>(out - moves);
 }
 
+int FastBoard::generateQuietChecks(FastMove *moves, const CheckInfo &ci) const {
+    if (ci.enemyKingSq >= 64) {
+        return 0;
+    }
+
+    FastMove *out = moves;
+    const FastColor us = static_cast<FastColor>(sideToMove);
+    const Bitboard occ = occupancy();
+    const Bitboard empty = ~occ;
+    const Bitboard blockers = ci.blockersForEnemyKing;
+
+    // 1. Pawns: non-promotion pushes giving direct or discovered check.
+    const Bitboard ourPawns = pieces(us, Pawn);
+    if (ourPawns != 0) {
+        const Bitboard promoRank = us == White ? Rank8 : Rank1;
+        const int forward = us == White ? -8 : 8;
+        const Bitboard pawnChecks = ci.checkSquares[Pawn];
+
+        Bitboard singlePush =
+            (us == White ? (ourPawns >> 8) : (ourPawns << 8)) & empty;
+        Bitboard doublePush =
+            (us == White ? ((singlePush & Rank3) >> 8)
+                         : ((singlePush & Rank6) << 8)) &
+            empty;
+        singlePush &= ~promoRank;
+
+        Bitboard singleChecks = singlePush & pawnChecks;
+        Bitboard doubleChecks = doublePush & pawnChecks;
+
+        const Bitboard discPawns =
+            ourPawns & blockers & ~g_attackTables.fileLine[ci.enemyKingSq];
+        if (discPawns != 0) {
+            Bitboard discSingle =
+                (us == White ? (discPawns >> 8) : (discPawns << 8)) & empty;
+            Bitboard discDouble =
+                (us == White ? ((discSingle & Rank3) >> 8)
+                             : ((discSingle & Rank6) << 8)) &
+                empty;
+            discSingle &= ~promoRank;
+            singleChecks |= discSingle;
+            doubleChecks |= discDouble;
+        }
+
+        while (singleChecks != 0) {
+            const int to = popLsb(singleChecks);
+            *out++ = makeFastMove(to - forward, to);
+        }
+        while (doubleChecks != 0) {
+            const int to = popLsb(doubleChecks);
+            *out++ = makeFastMove(to - 2 * forward, to);
+        }
+    }
+
+    // 2. Knights.
+    Bitboard knights = pieces(us, Knight);
+    if (knights != 0) {
+        const Bitboard knightTargets = empty & ci.checkSquares[Knight];
+        if (knightTargets != 0 || (knights & blockers) != 0) {
+            while (knights != 0) {
+                const int from = popLsb(knights);
+                const Bitboard target =
+                    (blockers & squareBB(from)) != 0 ? empty : knightTargets;
+                if (target == 0) {
+                    continue;
+                }
+                Bitboard att = g_attackTables.knight[from] & target;
+                while (att != 0) {
+                    *out++ = makeFastMove(from, popLsb(att));
+                }
+            }
+        }
+    }
+
+    // 3. Bishops.
+    Bitboard bishops = pieces(us, Bishop);
+    if (bishops != 0) {
+        const Bitboard bishopChecks = ci.checkSquares[Bishop];
+        const Bitboard bishopTargets = empty & bishopChecks;
+        if (bishopTargets != 0 || (bishops & blockers) != 0) {
+            while (bishops != 0) {
+                const int from = popLsb(bishops);
+                const Bitboard target =
+                    (blockers & squareBB(from)) != 0
+                        ? (empty &
+                           (bishopChecks |
+                            ~g_attackTables.lineBB[ci.enemyKingSq][from]))
+                        : bishopTargets;
+                if ((g_attackTables.pseudoBishop[from] & target) == 0) {
+                    continue;
+                }
+                Bitboard att = bishopAttacks(from, occ) & target;
+                while (att != 0) {
+                    *out++ = makeFastMove(from, popLsb(att));
+                }
+            }
+        }
+    }
+
+    // 4. Rooks.
+    Bitboard rooks = pieces(us, Rook);
+    if (rooks != 0) {
+        const Bitboard rookChecks = ci.checkSquares[Rook];
+        const Bitboard rookTargets = empty & rookChecks;
+        if (rookTargets != 0 || (rooks & blockers) != 0) {
+            while (rooks != 0) {
+                const int from = popLsb(rooks);
+                const Bitboard target =
+                    (blockers & squareBB(from)) != 0
+                        ? (empty &
+                           (rookChecks |
+                            ~g_attackTables.lineBB[ci.enemyKingSq][from]))
+                        : rookTargets;
+                if ((g_attackTables.pseudoRook[from] & target) == 0) {
+                    continue;
+                }
+                Bitboard att = rookAttacks(from, occ) & target;
+                while (att != 0) {
+                    *out++ = makeFastMove(from, popLsb(att));
+                }
+            }
+        }
+    }
+
+    // 5. Queens.
+    Bitboard queens = pieces(us, Queen);
+    if (queens != 0) {
+        const Bitboard queenChecks = ci.checkSquares[Queen];
+        const Bitboard queenTargets = empty & queenChecks;
+        if (queenTargets != 0 || (queens & blockers) != 0) {
+            while (queens != 0) {
+                const int from = popLsb(queens);
+                const Bitboard target =
+                    (blockers & squareBB(from)) != 0
+                        ? (empty &
+                           (queenChecks |
+                            ~g_attackTables.lineBB[ci.enemyKingSq][from]))
+                        : queenTargets;
+                if (((g_attackTables.pseudoBishop[from] |
+                      g_attackTables.pseudoRook[from]) &
+                     target) == 0) {
+                    continue;
+                }
+                Bitboard att = queenAttacks(from, occ) & target;
+                while (att != 0) {
+                    *out++ = makeFastMove(from, popLsb(att));
+                }
+            }
+        }
+    }
+
+    // 6. King discovered checks & Castling rook checks.
+    const int kSq = kingSq[us];
+    if (kSq < 64) {
+        if ((blockers & squareBB(kSq)) != 0) {
+            Bitboard att = g_attackTables.king[kSq] & empty &
+                           ~g_attackTables.lineBB[ci.enemyKingSq][kSq];
+            while (att != 0) {
+                *out++ = makeFastMove(kSq, popLsb(att));
+            }
+        }
+
+        if (castling != NoCastling) {
+            const auto maybeCastle = [&](FastMove m) {
+                if (givesCheck(m, ci)) {
+                    *out++ = m;
+                }
+            };
+            if (us == White) {
+                if ((castling & WhiteKingSide) != 0 &&
+                    (occ & (squareBB(61) | squareBB(62))) == 0) {
+                    maybeCastle(makeFastMove(60, 62));
+                }
+                if ((castling & WhiteQueenSide) != 0 &&
+                    (occ & (squareBB(57) | squareBB(58) | squareBB(59))) == 0) {
+                    maybeCastle(makeFastMove(60, 58));
+                }
+            } else {
+                if ((castling & BlackKingSide) != 0 &&
+                    (occ & (squareBB(5) | squareBB(6))) == 0) {
+                    maybeCastle(makeFastMove(4, 6));
+                }
+                if ((castling & BlackQueenSide) != 0 &&
+                    (occ & (squareBB(1) | squareBB(2) | squareBB(3))) == 0) {
+                    maybeCastle(makeFastMove(4, 2));
+                }
+            }
+        }
+    }
+
+    return static_cast<int>(out - moves);
+}
+
 int FastBoard::generateEvasions(FastMove *moves, const CheckState &cs) const {
     if (cs.checkers == 0) {
         return generatePseudoLegalMoves(moves);

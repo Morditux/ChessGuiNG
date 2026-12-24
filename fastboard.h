@@ -330,6 +330,7 @@ struct FastBoard {
     int generatePseudoLegalMoves(FastMove *moves) const;
     int generateTacticalMoves(FastMove *moves) const;
     int generateQuietMoves(FastMove *moves) const;
+    int generateQuietChecks(FastMove *moves, const CheckInfo &ci) const;
     int generateEvasions(FastMove *moves, const CheckState &cs) const;
 
     // Applies a known-legal move without checking king safety.
